@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HUNTRR</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <div id="hud">
+      <div id="crosshair">+</div>
+      <div id="hint">Clique para jogar &bull; WASD mover &bull; Shift correr &bull; Ctrl agachar &bull; E interagir &bull; Tab/Esc libera o mouse</div>
+      <div id="status">
+        <span id="status-posture">EM PÉ</span>
+        <span id="status-weapon">Sem arma</span>
+        <span id="status-time">06:00</span>
+      </div>
+      <div id="interaction-prompt"></div>
+      <div id="pickup-log"></div>
+      <div id="inventory-panel">
+        <div class="inv-title">INVENTÁRIO</div>
+        <div id="inventory-list"></div>
+      </div>
+    </div>
+
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

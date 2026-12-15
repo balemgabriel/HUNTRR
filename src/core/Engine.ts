@@ -1,0 +1,1593 @@
+import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { InputManager } from './InputManager';
+import { Noise2D } from './Noise';
+import { Player } from '../entities/Player';
+import { Camp } from '../entities/Camp';
+import { Campfire } from '../entities/Campfire';
+import { Animal, type AnimalSpecies } from '../entities/Animal';
+import { Inventory } from '../systems/Inventory';
+import { WeaponSystem } from '../systems/WeaponSystem';
+import { createRetroPostProcessShader } from '../shaders/RetroPostProcess';
+
+interface Projectile {
+  mesh: THREE.Mesh;
+  velocity: THREE.Vector3;
+  gravity: number;
+  life: number;
+  damage: number;
+}
+
+interface CollectiblePlant {
+  id: number;
+  mesh: THREE.Group;
+  itemId: 'herb_fibra' | 'herb_raiz' | 'herb_cogumelo';
+  name: string;
+  collected: boolean;
+  position: THREE.Vector3;
+}
+
+export class Engine {
+  readonly scene: THREE.Scene;
+  readonly renderer: THREE.WebGLRenderer;
+  readonly camera: THREE.PerspectiveCamera;
+  readonly input: InputManager;
+  readonly player: Player;
+  readonly inventory = new Inventory();
+  readonly weapons = new WeaponSystem();
+
+  private readonly composer: EffectComposer;
+  private readonly retroPass: ShaderPass;
+  private readonly clock = new THREE.Clock();
+  private readonly container: HTMLElement;
+  private rafId: number | null = null;
+
+  // Terrain
+  private readonly noise = new Noise2D(20261215);
+  private readonly terrainSize = 260;
+  private readonly terrainSegments = 180;
+  private readonly terrainMaxHeight = 9;
+  private terrain!: THREE.Mesh;
+
+  // Pixel scale: 1 = native, 2 = half-res (more retro).
+  private readonly pixelScale = 2;
+
+  // World
+  private camp!: Camp;
+  private campfire!: Campfire;
+  private readonly animals: Animal[] = [];
+  private readonly projectiles: Projectile[] = [];
+  private readonly plants: CollectiblePlant[] = [];
+  private readonly firewoodPickups: Array<{ mesh: THREE.Group; position: THREE.Vector3; collected: boolean }> = [];
+  private nextPlantId = 1;
+
+  // Time
+  private timeOfDay = 9.5; // 09:30 (dia)
+  private readonly dayLengthMinutes = 24; // real minutes for a full day (slow passage). Sleep jumps.
+
+  // UI
+  private promptText: string | null = null;
+  private promptEl: HTMLElement | null = null;
+
+  // Bow draw
+  private bowDrawing = false;
+  private bowTension = 0; // 0..1
+  private bowHoldTime = 0;
+  private bowTremor = 0;
+  private bowArrowHideTimer = 0;
+  private bowView!: THREE.Group;
+  private bowString!: THREE.Line;
+  private bowArrowView!: THREE.Mesh;
+  private bowDrawHand!: THREE.Group;
+
+  // Lighting refs for day/night tint
+  private hemiLight!: THREE.HemisphereLight;
+  private sunLight!: THREE.DirectionalLight;
+
+  constructor(container: HTMLElement) {
+    this.container = container;
+    this.promptEl = document.getElementById('interaction-prompt');
+
+    // Scene
+    this.scene = new THREE.Scene();
+    const skyColor = 0x9fb3c8;
+    this.scene.background = new THREE.Color(skyColor);
+    this.scene.fog = new THREE.FogExp2(skyColor, 0.012);
+
+    // Camera
+    this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 260);
+    this.camera.rotation.order = 'YXZ';
+
+    // Renderer
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: 'high-performance',
+      stencil: false,
+      depth: true,
+    });
+    this.renderer.setPixelRatio(1);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.domElement.tabIndex = 0;
+    this.renderer.domElement.style.outline = 'none';
+    this.container.appendChild(this.renderer.domElement);
+
+    // Input
+    this.input = new InputManager(this.renderer.domElement);
+
+    // Player
+    this.player = new Player(this.camera);
+    this.scene.add(this.player.yaw);
+    this.createBowView();
+
+    // Lights
+    this.setupLights();
+
+    // World
+    this.createTerrain();
+    this.createTrees(520);
+    this.createBushes(220);
+    this.createRocks(90);
+    this.createCollectiblePlants(90);
+    this.createFirewoodPickups(35);
+    this.createLandmarks();
+    this.createCamp();
+    this.spawnAnimals();
+
+    // Place player near camp
+    const startX = -2;
+    const startZ = 10;
+    this.player.position.set(startX, this.getTerrainHeight(startX, startZ) + 1.7, startZ);
+
+    // Post-processing
+    const renderPass = new RenderPass(this.scene, this.camera);
+    this.retroPass = new ShaderPass(createRetroPostProcessShader());
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.addPass(renderPass);
+    this.composer.addPass(this.retroPass);
+
+    // Initial UI
+    this.inventory.render();
+    this.weapons.render();
+    this.updateTimeUi();
+    this.applyTimeOfDayLighting();
+    this.showPickupLog('Acampamento montado. Escolha sua arma na mesa. (1 arco / 2 rifle)');
+
+    this.resize();
+    window.addEventListener('resize', this.resize);
+  }
+
+  start(): void {
+    if (this.rafId !== null) return;
+    this.clock.start();
+    const loop = () => {
+      this.rafId = requestAnimationFrame(loop);
+      const dt = Math.min(this.clock.getDelta(), 0.05);
+      this.update(dt);
+      this.render();
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  stop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private update(dt: number): void {
+    this.player.update(dt, this.input, (x, z) => this.getTerrainHeight(x, z));
+    this.confinePlayerToWorld();
+    this.updateTime(dt);
+    this.updateAnimals(dt);
+    this.updateProjectiles(dt);
+    this.handleWeaponInput();
+    this.updateBowDraw(dt);
+    this.updateBowView(dt);
+    this.handleInteraction();
+    this.updateInteractionPrompt();
+    this.campfire.update(dt);
+  }
+
+  private render(): void {
+    this.composer.render();
+  }
+
+  private resize = (): void => {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+
+    const internalW = Math.max(320, Math.floor(w / this.pixelScale));
+    const internalH = Math.max(240, Math.floor(h / this.pixelScale));
+
+    this.renderer.setSize(internalW, internalH, false);
+    this.composer.setSize(internalW, internalH);
+    this.retroPass.uniforms['resolution'].value.set(internalW, internalH);
+  };
+
+  private setupLights(): void {
+    this.hemiLight = new THREE.HemisphereLight(0xddeeff, 0x445533, 0.85);
+    this.hemiLight.position.set(0, 50, 0);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff1d6, 1.15);
+    this.sunLight.position.set(40, 60, 20);
+    this.sunLight.castShadow = false;
+    this.scene.add(this.sunLight);
+
+    const fill = new THREE.DirectionalLight(0x9bb0c8, 0.25);
+    fill.position.set(-30, 20, -20);
+    this.scene.add(fill);
+  }
+
+  // ---------- Time ----------
+
+  private updateTime(dt: number): void {
+    // Slow ambient time progression
+    const hoursPerSecond = 24 / (this.dayLengthMinutes * 60);
+    this.timeOfDay = (this.timeOfDay + dt * hoursPerSecond) % 24;
+    this.updateTimeUi();
+    this.applyTimeOfDayLighting();
+  }
+
+  private advanceTime(hours: number): void {
+    this.timeOfDay = (this.timeOfDay + hours) % 24;
+    this.updateTimeUi();
+    this.applyTimeOfDayLighting();
+  }
+
+  private formatTime(): string {
+    const h = Math.floor(this.timeOfDay) % 24;
+    const m = Math.floor((this.timeOfDay - Math.floor(this.timeOfDay)) * 60);
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  }
+
+  private updateTimeUi(): void {
+    const el = document.getElementById('status-time');
+    if (el) el.textContent = this.formatTime();
+  }
+
+  private applyTimeOfDayLighting(): void {
+    // Simple day/night curve
+    const t = this.timeOfDay;
+    // daylight factor: 1 at noon, ~0 at night
+    const daylight = Math.max(0, Math.sin(((t - 6) / 12) * Math.PI));
+    const dusk = Math.max(0, 1 - Math.abs(t - 18) / 3) * 0.35;
+
+    const skyDay = new THREE.Color(0x9fb3c8);
+    const skyNight = new THREE.Color(0x0b1020);
+    const skyDusk = new THREE.Color(0x8a5a4a);
+    const sky = skyNight.clone().lerp(skyDay, daylight * 0.9);
+    sky.lerp(skyDusk, dusk);
+
+    this.scene.background = sky;
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.copy(sky);
+      this.scene.fog.density = 0.012 + (1 - daylight) * 0.01;
+    }
+
+    this.sunLight.intensity = 0.15 + daylight * 1.05;
+    this.sunLight.color.setHSL(0.1, 0.4, 0.6 + daylight * 0.35);
+    this.hemiLight.intensity = 0.2 + daylight * 0.7;
+  }
+
+  // ---------- Camp / interactions ----------
+
+  private createCamp(): void {
+    this.camp = new Camp((x, z) => this.getTerrainHeight(x, z));
+    this.scene.add(this.camp.group);
+
+    // Interactive campfire at center of camp
+    const fireX = -4.5;
+    const fireZ = 4.2;
+    const firePos = new THREE.Vector3(fireX, this.getTerrainHeight(fireX, fireZ), fireZ);
+    this.campfire = new Campfire(firePos);
+    this.scene.add(this.campfire.group);
+    this.scene.add(this.campfire.light);
+  }
+
+  private handleInteraction(): void {
+    if (!this.input.consumeInteractPress()) return;
+    if (!this.input.state.pointerLocked) return;
+
+    // Priority: dead animal harvest
+    const dead = this.getNearbyDeadAnimal();
+    if (dead) {
+      this.harvestAnimal(dead);
+      return;
+    }
+
+    // Collectible plant
+    const plant = this.getNearbyPlant();
+    if (plant) {
+      this.collectPlant(plant);
+      return;
+    }
+
+    // Firewood pickup in world
+    const wood = this.getNearbyFirewood();
+    if (wood) {
+      wood.collected = true;
+      this.scene.remove(wood.mesh);
+      this.inventory.add('firewood', 1);
+      this.showPickupLog('Coletou: Lenha.');
+      return;
+    }
+
+    // Campfire
+    if (this.isNearCampfire()) {
+      if (this.campfire.state === 'UNLIT') {
+        this.lightCampfire();
+      } else {
+        this.restAtCampfire();
+      }
+      return;
+    }
+
+    // Camp interactables
+    const interactable = this.getNearbyCampInteractable();
+    if (!interactable) return;
+
+    if (interactable.id === 'sleep') {
+      this.sleepAtCamp();
+    } else if (interactable.id === 'skin') {
+      this.processCarcassAtTable();
+    } else if (interactable.id === 'weapons') {
+      this.showPickupLog('Mesa de armas: [1] Arco  [2] Rifle  [R] Limpar arma equipada');
+    } else if (interactable.id === 'firewood') {
+      this.takeWoodFromPile();
+    }
+  }
+
+  private handleWeaponInput(): void {
+    if (this.input.consumeSlot1Press()) {
+      this.cancelBowDraw();
+      this.weapons.equip('bow');
+      this.showPickupLog('Equipou: Arco de caça (segure para puxar, solte para disparar).');
+    }
+    if (this.input.consumeSlot2Press()) {
+      this.cancelBowDraw();
+      this.weapons.equip('rifle');
+      this.showPickupLog('Equipou: Rifle .30 (mais potente, danifica a pele).');
+    }
+    if (this.input.consumeCleanPress()) {
+      const nearWeaponTable = this.isNearCampInteractable('weapons');
+      if (nearWeaponTable) {
+        this.weapons.cleanCurrent(100);
+        this.showPickupLog('Arma limpa e lubrificada.');
+      } else {
+        this.showPickupLog('Vá até a mesa de armas no acampamento para limpar a arma.');
+      }
+    }
+
+    if (this.input.consumeCampfirePress()) {
+      if (this.isNearCampfire()) {
+        if (this.campfire.state === 'LIT') {
+          this.campfire.extinguish();
+          this.showPickupLog('Você apagou a fogueira.');
+        } else {
+          this.lightCampfire();
+        }
+      } else {
+        this.showPickupLog('Aproxime-se da fogueira do acampamento para acender/apagar.');
+      }
+    }
+
+    const firePressed = this.input.consumeFirePress();
+    const fireReleased = this.input.consumeFireRelease();
+
+    if (this.weapons.def.id === 'rifle') {
+      if (firePressed) this.tryShootRifle();
+      // ignore release for rifle
+    } else {
+      // Bow: hold to draw, release to shoot
+      if (firePressed && !this.bowDrawing) {
+        this.startBowDraw();
+      }
+      if (fireReleased && this.bowDrawing) {
+        this.releaseBow();
+      }
+    }
+  }
+
+  private getNearbyCampInteractable() {
+    const p = this.player.position;
+    let best: { id: 'sleep' | 'skin' | 'weapons' | 'firewood'; label: string; dist: number } | null = null;
+    for (const it of this.camp.interactables) {
+      const dx = p.x - it.position.x;
+      const dz = p.z - it.position.z;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+      if (dist <= it.radius && (!best || dist < best.dist)) {
+        best = { id: it.id, label: it.label, dist };
+      }
+    }
+    return best;
+  }
+
+  private isNearCampInteractable(id: 'sleep' | 'skin' | 'weapons'): boolean {
+    const p = this.player.position;
+    return this.camp.interactables.some((it) => {
+      if (it.id !== id) return false;
+      const dx = p.x - it.position.x;
+      const dz = p.z - it.position.z;
+      return Math.sqrt(dx * dx + dz * dz) <= it.radius;
+    });
+  }
+
+  private updateInteractionPrompt(): void {
+    if (!this.promptEl) return;
+    let text: string | null = null;
+
+    const dead = this.getNearbyDeadAnimal();
+    if (dead) {
+      text = `[E] Coletar ${dead.def.name.toLowerCase()}`;
+    } else {
+      const plant = this.getNearbyPlant();
+      if (plant) {
+        text = `[E] Coletar ${plant.name.toLowerCase()}`;
+      } else {
+        const wood = this.getNearbyFirewood();
+        if (wood) {
+          text = '[E] Coletar lenha';
+        } else if (this.isNearCampfire()) {
+          text = this.campfire.state === 'LIT'
+            ? '[E] Descansar na fogueira   [F] Apagar fogueira'
+            : '[E] Acender fogueira   [F] Acender';
+        } else {
+          const camp = this.getNearbyCampInteractable();
+          if (camp) text = camp.label;
+        }
+      }
+    }
+
+    if (text !== this.promptText) {
+      this.promptText = text;
+      this.promptEl.textContent = text ?? '';
+      this.promptEl.classList.toggle('visible', !!text);
+    }
+  }
+
+  private isNearCampfire(): boolean {
+    const p = this.player.position;
+    const dx = p.x - this.campfire.position.x;
+    const dz = p.z - this.campfire.position.z;
+    return Math.hypot(dx, dz) <= this.campfire.interactRadius;
+  }
+
+  private getNearbyFirewood(): { mesh: THREE.Group; position: THREE.Vector3; collected: boolean } | null {
+    const p = this.player.position;
+    for (const w of this.firewoodPickups) {
+      if (w.collected) continue;
+      if (p.distanceTo(w.position) < 1.8) return w;
+    }
+    return null;
+  }
+
+  private lightCampfire(): void {
+    if (this.campfire.state === 'LIT') return;
+    if (this.inventory.has('firewood', 1)) {
+      this.inventory.remove('firewood', 1);
+      this.campfire.lightUp();
+      this.showPickupLog('Você acendeu a fogueira (usou 1 lenha).');
+    } else {
+      // MVP: allow lighting without firewood but give clear feedback
+      this.campfire.lightUp();
+      this.showPickupLog('Você acendeu a fogueira (sem lenha no inventário, modo acampamento).');
+    }
+  }
+
+  private restAtCampfire(): void {
+    // Cook one raw meat if available
+    let cookedMsg = '';
+    if (this.inventory.has('meat_raw', 1)) {
+      this.inventory.remove('meat_raw', 1);
+      this.inventory.add('meat_cooked', 1);
+      cookedMsg = ' Preparou 1 carne assada.';
+    }
+
+    // Pass time a bit (rest)
+    const before = this.timeOfDay;
+    if (this.timeOfDay > 7 && this.timeOfDay < 18) {
+      this.advanceTime(2);
+      this.showPickupLog(`Você descansou na fogueira por um tempo.${cookedMsg} Agora são ${this.formatTime()}.`);
+    } else {
+      // Rest until morning
+      let hoursToAdvance = 6 - this.timeOfDay;
+      if (hoursToAdvance <= 0.5) hoursToAdvance += 24;
+      this.advanceTime(hoursToAdvance);
+      this.showPickupLog(`Você descansou na fogueira até amanhecer.${cookedMsg} Agora são ${this.formatTime()}.`);
+    }
+    void before;
+  }
+
+  private takeWoodFromPile(): void {
+    if (this.camp.firewoodAvailable <= 0) {
+      this.showPickupLog('A pilha de lenha do acampamento acabou. Colete lenha na mata.');
+      return;
+    }
+    this.camp.firewoodAvailable -= 1;
+    this.inventory.add('firewood', 1);
+    this.showPickupLog(`Pegou 1 lenha da pilha. (${this.camp.firewoodAvailable} restantes)`);
+  }
+
+  private sleepAtCamp(): void {
+    // Pass time to next morning or +8 hours
+    const targetMorning = 6;
+    let hoursToAdvance = targetMorning - this.timeOfDay;
+    if (hoursToAdvance <= 0.5) hoursToAdvance += 24;
+    // If it's day, just rest a bit
+    if (this.timeOfDay > 7 && this.timeOfDay < 20) {
+      hoursToAdvance = 2;
+    }
+    this.advanceTime(hoursToAdvance);
+    this.showPickupLog(`Você descansou no acampamento. Agora são ${this.formatTime()}.`);
+  }
+
+  private processCarcassAtTable(): void {
+    // Consume one carcass and yield meat+pelt based on species
+    const carcassOrder: Array<{
+      id: 'carcass_moose' | 'carcass_deer' | 'carcass_hare' | 'carcass_rabbit';
+      meat: number;
+      pelt: 'pelt_moose' | 'pelt_deer' | 'pelt_hare' | 'pelt_rabbit';
+      label: string;
+    }> = [
+      { id: 'carcass_moose', meat: 5, pelt: 'pelt_moose', label: 'Carcaça de alce' },
+      { id: 'carcass_deer', meat: 3, pelt: 'pelt_deer', label: 'Carcaça de cervo' },
+      { id: 'carcass_hare', meat: 1, pelt: 'pelt_hare', label: 'Carcaça de lebre' },
+      { id: 'carcass_rabbit', meat: 1, pelt: 'pelt_rabbit', label: 'Carcaça de coelho' },
+    ];
+    for (const c of carcassOrder) {
+      if (this.inventory.has(c.id, 1)) {
+        this.inventory.remove(c.id, 1);
+        this.inventory.add('meat_raw', c.meat);
+        this.inventory.add(c.pelt, 1);
+        this.showPickupLog(`Processou ${c.label.toLowerCase()}: +${c.meat} carne, +1 pele.`);
+        return;
+      }
+    }
+    this.showPickupLog('Sem carcaça para processar. Cace e colete um animal primeiro.');
+  }
+
+  // ---------- Bow first-person view ----------
+
+  private createBowView(): void {
+    this.bowView = new THREE.Group();
+    this.bowView.name = 'bowView';
+    // Pushed further from camera to avoid near-plane clipping
+    this.bowView.position.set(0.22, -0.24, -0.78);
+    this.bowView.rotation.set(0.02, -0.18, 0.02);
+    this.bowView.scale.setScalar(0.9);
+
+    const woodMat = new THREE.MeshLambertMaterial({ color: 0x7a4f2e, flatShading: true });
+    const darkMat = new THREE.MeshLambertMaterial({ color: 0x4a2f1b, flatShading: true });
+    const stringMat = new THREE.LineBasicMaterial({ color: 0xe8e0cf });
+    const skinMat = new THREE.MeshLambertMaterial({ color: 0xc9a07a, flatShading: true });
+    const sleeveMat = new THREE.MeshLambertMaterial({ color: 0x5a5a4a, flatShading: true });
+
+    // Limbs (upper/lower)
+    const limbGeo = new THREE.BoxGeometry(0.05, 0.42, 0.05);
+    const upper = new THREE.Mesh(limbGeo, woodMat);
+    upper.position.set(0, 0.24, 0);
+    upper.rotation.z = -0.28;
+    this.bowView.add(upper);
+
+    const lower = new THREE.Mesh(limbGeo, woodMat);
+    lower.position.set(0, -0.24, 0);
+    lower.rotation.z = 0.28;
+    this.bowView.add(lower);
+
+    // Grip
+    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 0.07), darkMat);
+    grip.position.set(0, 0, 0.01);
+    this.bowView.add(grip);
+
+    // Tips
+    const tipGeo = new THREE.BoxGeometry(0.035, 0.08, 0.035);
+    const tipTop = new THREE.Mesh(tipGeo, darkMat);
+    tipTop.position.set(-0.11, 0.44, 0);
+    tipTop.rotation.z = -0.28;
+    this.bowView.add(tipTop);
+    const tipBot = new THREE.Mesh(tipGeo, darkMat);
+    tipBot.position.set(-0.11, -0.44, 0);
+    tipBot.rotation.z = 0.28;
+    this.bowView.add(tipBot);
+
+    // String
+    const stringGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-0.12, 0.47, 0),
+      new THREE.Vector3(-0.12, 0, 0),
+      new THREE.Vector3(-0.12, -0.47, 0),
+    ]);
+    this.bowString = new THREE.Line(stringGeo, stringMat);
+    this.bowView.add(this.bowString);
+
+    // Arrow (visible when drawing / equipped)
+    const arrow = new THREE.Mesh(
+      new THREE.BoxGeometry(0.02, 0.02, 0.72),
+      new THREE.MeshLambertMaterial({ color: 0x8a6a42, flatShading: true }),
+    );
+    arrow.position.set(-0.02, 0, -0.1);
+    this.bowArrowView = arrow;
+    this.bowView.add(arrow);
+
+    // Arrow tip
+    const tip = new THREE.Mesh(
+      new THREE.BoxGeometry(0.03, 0.03, 0.08),
+      new THREE.MeshLambertMaterial({ color: 0x9a9a9a, flatShading: true }),
+    );
+    tip.position.set(0, 0, -0.38);
+    arrow.add(tip);
+
+    // Bow hand (holds grip) - simple low-poly arm/hand
+    const bowHand = new THREE.Group();
+    const bowSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.28), sleeveMat);
+    bowSleeve.position.set(0.02, -0.05, 0.2);
+    bowHand.add(bowSleeve);
+    const bowHandMesh = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.06, 0.1), skinMat);
+    bowHandMesh.position.set(0.0, -0.02, 0.04);
+    bowHand.add(bowHandMesh);
+    this.bowView.add(bowHand);
+
+    // Draw hand (pulls string) - moves with tension
+    this.bowDrawHand = new THREE.Group();
+    const drawSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.09, 0.32), sleeveMat);
+    drawSleeve.position.set(0, 0, 0.18);
+    this.bowDrawHand.add(drawSleeve);
+    const drawHandMesh = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.06, 0.1), skinMat);
+    drawHandMesh.position.set(0, 0, 0.0);
+    this.bowDrawHand.add(drawHandMesh);
+    // Fingers hint
+    const fingers = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.02, 0.05), skinMat);
+    fingers.position.set(0, -0.03, -0.04);
+    this.bowDrawHand.add(fingers);
+    this.bowDrawHand.position.set(-0.1, -0.02, 0.1);
+    this.bowView.add(this.bowDrawHand);
+
+    this.camera.add(this.bowView);
+    this.bowView.visible = true;
+  }
+
+  private updateBowView(dt: number): void {
+    if (!this.bowView) return;
+    const isBow = this.weapons.def.id === 'bow';
+    this.bowView.visible = isBow;
+
+    if (!isBow) return;
+    this.bowArrowHideTimer = Math.max(0, this.bowArrowHideTimer - dt);
+
+    // Idle sway
+    const t = performance.now() * 0.001;
+    const moving = this.player.noiseRadius > 1.6;
+    const sway = moving ? 0.008 : 0.003;
+    const bob = moving ? 0.01 : 0.003;
+    this.bowView.position.x = 0.22 + Math.sin(t * 1.8) * sway;
+    this.bowView.position.y = -0.24 + Math.sin(t * 2.4) * bob;
+
+    // Draw animation
+    const pull = this.bowTension; // 0..1
+    const pullZ = pull * 0.26; // string/arrow pulled back toward camera
+    this.bowArrowView.position.set(-0.06 - pull * 0.06, 0, -0.08 + pullZ);
+    this.bowArrowView.visible = this.bowArrowHideTimer <= 0;
+
+    // Draw hand follows the string
+    this.bowDrawHand.position.set(-0.1 - pull * 0.08, -0.02, 0.1 + pullZ);
+    this.bowDrawHand.rotation.y = -0.1 - pull * 0.05;
+
+    // String bends with pull
+    const stringGeo = this.bowString.geometry as THREE.BufferGeometry;
+    const pos = stringGeo.getAttribute('position') as THREE.BufferAttribute;
+    // top point
+    pos.setXYZ(0, -0.12, 0.47, 0);
+    // middle point (pulled back with arrow/hand)
+    pos.setXYZ(1, -0.12 - pull * 0.16, 0, pullZ);
+    // bottom point
+    pos.setXYZ(2, -0.12, -0.47, 0);
+    pos.needsUpdate = true;
+
+    // Slight tilt when drawing (subtle)
+    this.bowView.rotation.z = 0.02 + pull * 0.015;
+    this.bowView.rotation.x = 0.02 - pull * 0.01;
+
+    // Tremor visual (very light)
+    if (this.bowTremor > 0) {
+      this.bowView.position.x += (Math.random() - 0.5) * this.bowTremor * 0.003;
+      this.bowView.position.y += (Math.random() - 0.5) * this.bowTremor * 0.003;
+    }
+  }
+
+  // ---------- Shooting / Bow ----------
+
+  private startBowDraw(): void {
+    if (!this.input.state.pointerLocked) return;
+    if (!this.weapons.canUse()) {
+      this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
+      return;
+    }
+    this.bowDrawing = true;
+    this.bowTension = 0;
+    this.bowHoldTime = 0;
+    this.bowTremor = 0;
+  }
+
+  private updateBowDraw(dt: number): void {
+    if (!this.bowDrawing || this.weapons.def.id !== 'bow') {
+      this.bowTremor = Math.max(0, this.bowTremor - dt * 2);
+      this.applyBowTremor(dt);
+      return;
+    }
+
+    const drawTime = 1.0; // seconds to full draw
+    this.bowTension = Math.min(1, this.bowTension + dt / drawTime);
+
+    if (this.bowTension >= 1) {
+      this.bowHoldTime += dt;
+      // Fatigue after 2.8s at full draw
+      if (this.bowHoldTime > 2.8) {
+        this.bowTremor = Math.min(1, (this.bowHoldTime - 2.8) / 3.0);
+      }
+      // Auto-release if held too long
+      if (this.bowHoldTime > 5.5) {
+        this.releaseBow(true);
+        return;
+      }
+    } else {
+      this.bowHoldTime = 0;
+      this.bowTremor = 0;
+    }
+
+    // Apply tremor to camera while aiming
+    this.applyBowTremor(dt);
+  }
+
+  private applyBowTremor(dt: number): void {
+    if (this.bowTremor <= 0) return;
+    // Very light camera shake (only after holding too long at full draw)
+    const t = performance.now() * 0.001;
+    const amount = this.bowTremor * 0.0015;
+    this.player.pitch.rotation.x += Math.sin(t * 7.5) * amount * dt;
+    this.player.yaw.rotation.y += Math.cos(t * 6.2) * amount * dt;
+  }
+
+  private releaseBow(auto = false): void {
+    if (!this.bowDrawing) return;
+    const tension = this.bowTension;
+    this.bowDrawing = false;
+    this.bowTremor = 0;
+    this.bowHoldTime = 0;
+    this.bowTension = 0;
+
+    if (!this.input.state.pointerLocked) return;
+    if (!this.weapons.canUse()) {
+      this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
+      return;
+    }
+
+    if (tension < 0.2) {
+      this.showPickupLog('Puxou pouco a corda: a flecha caiu sem força.');
+      // still fire a weak arrow
+    }
+
+    if (auto) {
+      this.showPickupLog('Seu braço cansou e o disparo saiu fraco.');
+    }
+
+    const def = this.weapons.def;
+    this.weapons.applyShotWear();
+
+    // Scale by tension
+    const power = THREE.MathUtils.lerp(0.25, 1.0, tension);
+    const damage = Math.max(8, Math.round(def.damage * power));
+    const speed = def.projectileSpeed * THREE.MathUtils.lerp(0.35, 1.0, tension);
+    const gravity = def.gravity * THREE.MathUtils.lerp(1.25, 0.85, tension);
+    this.fireArrow(damage, speed, gravity);
+    this.bowArrowHideTimer = 0.35;
+  }
+
+  private cancelBowDraw(): void {
+    this.bowDrawing = false;
+    this.bowTension = 0;
+    this.bowHoldTime = 0;
+    this.bowTremor = 0;
+  }
+
+  private tryShootRifle(): void {
+    if (!this.input.state.pointerLocked) return;
+    if (!this.weapons.canUse()) {
+      this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
+      return;
+    }
+    const def = this.weapons.def;
+    this.weapons.applyShotWear();
+    this.fireHitscan(def.damage);
+  }
+
+  private fireHitscan(damage: number): void {
+    const origin = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+    this.camera.getWorldPosition(origin);
+    this.camera.getWorldDirection(dir);
+
+    const ray = new THREE.Raycaster(origin, dir, 0.1, 220);
+    // collect animal meshes
+    const targets: THREE.Object3D[] = [];
+    for (const a of this.animals) {
+      if (!a.isDead) targets.push(a.group);
+    }
+    const hits = ray.intersectObjects(targets, true);
+    if (hits.length > 0) {
+      const hit = hits[0];
+      const animal = this.findAnimalByObject(hit.object);
+      if (animal && !animal.isDead) {
+        animal.takeDamage(damage);
+        this.showPickupLog(animal.isDead ? `Abateu: ${animal.def.name}.` : `Acertou ${animal.def.name} (${animal.health} HP).`);
+      }
+    } else {
+      // small miss feedback is optional
+    }
+
+    // muzzle flash hint (tiny ephemeral line/point not necessary) - keep simple
+  }
+
+  private fireArrow(damage: number, speed: number, gravity: number): void {
+    const origin = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+    this.camera.getWorldPosition(origin);
+    this.camera.getWorldDirection(dir);
+    origin.addScaledVector(dir, 0.6);
+
+    const geo = new THREE.BoxGeometry(0.03, 0.03, 0.6);
+    const mat = new THREE.MeshLambertMaterial({ color: 0x7a5a35, flatShading: true });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.copy(origin);
+
+    const velocity = dir.clone().multiplyScalar(speed);
+    this.scene.add(mesh);
+
+    this.projectiles.push({
+      mesh,
+      velocity,
+      gravity,
+      life: 6,
+      damage,
+    });
+  }
+
+  private updateProjectiles(dt: number): void {
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const p = this.projectiles[i];
+      p.life -= dt;
+      p.velocity.y -= p.gravity * dt * 0.55; // tuned gravity for bow feel
+      const delta = p.velocity.clone().multiplyScalar(dt);
+      const nextPos = p.mesh.position.clone().add(delta);
+
+      // Orient arrow
+      const dir = delta.clone().normalize();
+      if (dir.lengthSq() > 0.0001) {
+        const look = p.mesh.position.clone().add(dir);
+        p.mesh.lookAt(look);
+      }
+
+      // Collision with ground
+      const groundY = this.getTerrainHeight(nextPos.x, nextPos.z);
+      if (nextPos.y <= groundY + 0.05) {
+        this.scene.remove(p.mesh);
+        this.projectiles.splice(i, 1);
+        continue;
+      }
+
+      // Collision with animals (simple distance check)
+      let hitAnimal: Animal | null = null;
+      for (const a of this.animals) {
+        if (a.isDead) continue;
+        const target = a.position.clone();
+        target.y += 0.5 * a.def.scale;
+        if (target.distanceTo(nextPos) < 0.6 * a.def.scale + 0.2) {
+          hitAnimal = a;
+          break;
+        }
+      }
+
+      if (hitAnimal) {
+        hitAnimal.takeDamage(p.damage);
+        this.showPickupLog(hitAnimal.isDead ? `Abateu: ${hitAnimal.def.name}.` : `Flecha acertou ${hitAnimal.def.name} (${hitAnimal.health} HP).`);
+        this.scene.remove(p.mesh);
+        this.projectiles.splice(i, 1);
+        continue;
+      }
+
+      p.mesh.position.copy(nextPos);
+
+      if (p.life <= 0 || p.mesh.position.length() > 400) {
+        this.scene.remove(p.mesh);
+        this.projectiles.splice(i, 1);
+      }
+    }
+  }
+
+  private findAnimalByObject(obj: THREE.Object3D): Animal | null {
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      const id = cur.userData['animalId'];
+      if (typeof id === 'number') {
+        return this.animals.find((a) => a.id === id) ?? null;
+      }
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  // ---------- Animals / harvest ----------
+
+  private spawnAnimals(): void {
+    const plan: Array<{ species: AnimalSpecies; count: number }> = [
+      { species: 'rabbit', count: 10 },
+      { species: 'hare', count: 8 },
+      { species: 'deer', count: 7 },
+      { species: 'moose', count: 3 },
+    ];
+
+    for (const entry of plan) {
+      let placed = 0;
+      let attempts = 0;
+      while (placed < entry.count && attempts < entry.count * 30) {
+        attempts++;
+        const x = (Math.random() - 0.5) * (this.terrainSize - 40);
+        const z = (Math.random() - 0.5) * (this.terrainSize - 40);
+        // keep away from camp/spawn
+        const dCamp = Math.hypot(x - (-6), z - 4);
+        if (dCamp < 28) continue;
+        const y = this.getTerrainHeight(x, z);
+        const pos = new THREE.Vector3(x, y, z);
+        const animal = new Animal(entry.species, pos, (gx, gz) => this.getTerrainHeight(gx, gz), this.terrainSize / 2 - 6);
+        this.animals.push(animal);
+        this.scene.add(animal.group);
+        placed++;
+      }
+    }
+  }
+
+  private updateAnimals(dt: number): void {
+    for (const a of this.animals) a.update(dt);
+  }
+
+  private getNearbyDeadAnimal(): Animal | null {
+    const p = this.player.position;
+    let best: Animal | null = null;
+    let bestDist = Infinity;
+    for (const a of this.animals) {
+      if (!a.isDead || a.harvested) continue;
+      const d = p.distanceTo(a.position);
+      if (d < 2.0 && d < bestDist) {
+        best = a;
+        bestDist = d;
+      }
+    }
+    return best;
+  }
+
+  private harvestAnimal(animal: Animal): void {
+    if (animal.harvested) return;
+    animal.harvested = true;
+    // Give carcass item (player processes at skinning table)
+    const carcassId = (
+      {
+        rabbit: 'carcass_rabbit',
+        hare: 'carcass_hare',
+        deer: 'carcass_deer',
+        moose: 'carcass_moose',
+      } as const
+    )[animal.def.species];
+    this.inventory.add(carcassId, 1);
+
+    this.showPickupLog(`Coletou carcaça de ${animal.def.name.toLowerCase()}. Leve à mesa de processamento.`);
+
+    // Remove body from world (simple prototype)
+    this.scene.remove(animal.group);
+  }
+
+  // ---------- Plants / bushes ----------
+
+  private createBushes(count: number): void {
+    const bushGeo = new THREE.IcosahedronGeometry(0.6, 0);
+    const bushMat = new THREE.MeshLambertMaterial({ color: 0x3f6a35, flatShading: true });
+    const mesh = new THREE.InstancedMesh(bushGeo, bushMat, count);
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+
+    let placed = 0;
+    let attempts = 0;
+    while (placed < count && attempts < count * 8) {
+      attempts++;
+      const x = (Math.random() - 0.5) * (this.terrainSize - 10);
+      const z = (Math.random() - 0.5) * (this.terrainSize - 10);
+      const dCamp = Math.hypot(x - (-6), z - 4);
+      if (dCamp < 8) continue;
+      const y = this.getTerrainHeight(x, z);
+      const s = 0.45 + Math.random() * 0.8;
+      dummy.position.set(x, y + s * 0.35, z);
+      dummy.rotation.set(Math.random() * 0.4, Math.random() * Math.PI * 2, Math.random() * 0.4);
+      dummy.scale.set(s * (1 + Math.random() * 0.4), s * (0.6 + Math.random() * 0.3), s);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(placed, dummy.matrix);
+      const g = 0.75 + Math.random() * 0.4;
+      color.setRGB(0.25 * g, 0.5 * g, 0.2 * g);
+      mesh.setColorAt(placed, color);
+      placed++;
+    }
+    mesh.count = placed;
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    this.scene.add(mesh);
+  }
+
+  private createFirewoodPickups(count: number): void {
+    const woodMat = new THREE.MeshLambertMaterial({ color: 0x6b4a2f, flatShading: true });
+    for (let i = 0; i < count; i++) {
+      const x = (Math.random() - 0.5) * (this.terrainSize - 20);
+      const z = (Math.random() - 0.5) * (this.terrainSize - 20);
+      if (Math.hypot(x + 4.5, z - 4.2) < 10) continue;
+      const y = this.getTerrainHeight(x, z);
+      const g = new THREE.Group();
+      g.position.set(x, y, z);
+      const pieces = 1 + Math.floor(Math.random() * 2);
+      for (let j = 0; j < pieces; j++) {
+        const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.045, 0.55, 5), woodMat);
+        stick.rotation.z = Math.PI / 2;
+        stick.rotation.y = Math.random() * Math.PI;
+        stick.position.set((Math.random() - 0.5) * 0.15, 0.04 + j * 0.04, (Math.random() - 0.5) * 0.15);
+        g.add(stick);
+      }
+      this.scene.add(g);
+      this.firewoodPickups.push({ mesh: g, position: g.position.clone(), collected: false });
+    }
+  }
+
+  private createLandmarks(): void {
+    // Dirt trail from camp into forest
+    this.createDirtTrail();
+
+    // Mossy big rock
+    this.createMossyRock(18, 30, 1.8);
+    this.createMossyRock(-28, 55, 1.3);
+    this.createMossyRock(45, -20, 1.5);
+
+    // Dead trees
+    this.createDeadTree(12, 26, 1.1);
+    this.createDeadTree(-35, 18, 1.4);
+    this.createDeadTree(52, 48, 1.0);
+    this.createDeadTree(-20, -35, 1.2);
+
+    // Small puddles
+    this.createPuddle(10, 18, 1.6);
+    this.createPuddle(-30, -10, 1.2);
+  }
+
+  private createDirtTrail(): void {
+    const points: Array<[number, number]> = [
+      [-4, 8], [-2, 14], [2, 22], [8, 32], [14, 44], [20, 58], [28, 72]
+    ];
+    const dirtMat = new THREE.MeshLambertMaterial({ color: 0x6a5a42, flatShading: true });
+    for (let i = 0; i < points.length - 1; i++) {
+      const [x1, z1] = points[i];
+      const [x2, z2] = points[i + 1];
+      const midX = (x1 + x2) / 2;
+      const midZ = (z1 + z2) / 2;
+      const dx = x2 - x1;
+      const dz = z2 - z1;
+      const len = Math.hypot(dx, dz);
+      const angle = Math.atan2(dx, dz);
+      const geo = new THREE.PlaneGeometry(1.8, len + 0.4);
+      const mesh = new THREE.Mesh(geo, dirtMat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.rotation.z = -angle;
+      const y = this.getTerrainHeight(midX, midZ) + 0.03;
+      mesh.position.set(midX, y, midZ);
+      this.scene.add(mesh);
+    }
+  }
+
+  private createMossyRock(x: number, z: number, scale: number): void {
+    const y = this.getTerrainHeight(x, z);
+    const rockMat = new THREE.MeshLambertMaterial({ color: 0x7f7f78, flatShading: true });
+    const mossMat = new THREE.MeshLambertMaterial({ color: 0x5f7a4a, flatShading: true });
+    const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(1.0 * scale, 0), rockMat);
+    rock.position.set(x, y + 0.55 * scale, z);
+    rock.scale.set(1.2, 0.8, 1.0);
+    rock.rotation.set(Math.random(), Math.random(), Math.random());
+    this.scene.add(rock);
+
+    const moss = new THREE.Mesh(new THREE.DodecahedronGeometry(0.65 * scale, 0), mossMat);
+    moss.position.set(x + 0.2 * scale, y + 0.9 * scale, z - 0.1 * scale);
+    moss.scale.set(1.1, 0.35, 1.0);
+    this.scene.add(moss);
+  }
+
+  private createDeadTree(x: number, z: number, scale: number): void {
+    const y = this.getTerrainHeight(x, z);
+    const woodMat = new THREE.MeshLambertMaterial({ color: 0x5a4635, flatShading: true });
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.12 * scale, 0.28 * scale, 3.2 * scale, 6), woodMat);
+    trunk.position.set(x, y + 1.6 * scale, z);
+    trunk.rotation.z = 0.25;
+    trunk.rotation.x = 0.08;
+    this.scene.add(trunk);
+
+    for (let i = 0; i < 3; i++) {
+      const branch = new THREE.Mesh(new THREE.CylinderGeometry(0.03 * scale, 0.07 * scale, 1.1 * scale, 5), woodMat);
+      branch.position.set(x + (i - 1) * 0.25, y + (1.8 + i * 0.45) * scale, z);
+      branch.rotation.z = 0.8 + i * 0.3;
+      branch.rotation.y = i * 0.8;
+      this.scene.add(branch);
+    }
+  }
+
+  private createPuddle(x: number, z: number, scale: number): void {
+    const y = this.getTerrainHeight(x, z) + 0.02;
+    const mat = new THREE.MeshLambertMaterial({ color: 0x5f7f96, flatShading: true, transparent: true, opacity: 0.85 });
+    const puddle = new THREE.Mesh(new THREE.CircleGeometry(0.8 * scale, 8), mat);
+    puddle.rotation.x = -Math.PI / 2;
+    puddle.position.set(x, y, z);
+    this.scene.add(puddle);
+  }
+
+  private createCollectiblePlants(count: number): void {
+    const defs: Array<{ itemId: CollectiblePlant['itemId']; name: string; color: number; leafColor: number }> = [
+      { itemId: 'herb_fibra', name: 'Fibra vegetal', color: 0x7fa05a, leafColor: 0x6d8f4a },
+      { itemId: 'herb_raiz', name: 'Raiz amarga', color: 0x9a6a3a, leafColor: 0x587a3f },
+      { itemId: 'herb_cogumelo', name: 'Cogumelo silvestre', color: 0xc9a07a, leafColor: 0x8b4a3a },
+    ];
+
+    for (let i = 0; i < count; i++) {
+      const def = defs[Math.floor(Math.random() * defs.length)];
+      const x = (Math.random() - 0.5) * (this.terrainSize - 20);
+      const z = (Math.random() - 0.5) * (this.terrainSize - 20);
+      const dCamp = Math.hypot(x - (-6), z - 4);
+      if (dCamp < 10) continue;
+      const y = this.getTerrainHeight(x, z);
+
+      const g = new THREE.Group();
+      g.position.set(x, y, z);
+
+      if (def.itemId === 'herb_cogumelo') {
+        const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.05, 0.12, 5), new THREE.MeshLambertMaterial({ color: 0xd8ccb0, flatShading: true }));
+        stem.position.y = 0.06;
+        g.add(stem);
+        const cap = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.08, 6), new THREE.MeshLambertMaterial({ color: def.leafColor, flatShading: true }));
+        cap.position.y = 0.14;
+        g.add(cap);
+      } else {
+        // leafy plant
+        const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.03, 0.22, 5), new THREE.MeshLambertMaterial({ color: 0x6a5a3a, flatShading: true }));
+        stem.position.y = 0.11;
+        g.add(stem);
+        for (let j = 0; j < 4; j++) {
+          const leaf = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.02, 0.06), new THREE.MeshLambertMaterial({ color: j % 2 === 0 ? def.color : def.leafColor, flatShading: true }));
+          leaf.position.y = 0.16 + j * 0.04;
+          leaf.rotation.y = (j / 4) * Math.PI * 2;
+          leaf.rotation.z = 0.35;
+          g.add(leaf);
+        }
+      }
+
+      this.scene.add(g);
+      this.plants.push({
+        id: this.nextPlantId++,
+        mesh: g,
+        itemId: def.itemId,
+        name: def.name,
+        collected: false,
+        position: g.position.clone(),
+      });
+    }
+  }
+
+  private getNearbyPlant(): CollectiblePlant | null {
+    const p = this.player.position;
+    let best: CollectiblePlant | null = null;
+    let bestDist = Infinity;
+    for (const plant of this.plants) {
+      if (plant.collected) continue;
+      const d = p.distanceTo(plant.position);
+      if (d < 1.8 && d < bestDist) {
+        best = plant;
+        bestDist = d;
+      }
+    }
+    return best;
+  }
+
+  private collectPlant(plant: CollectiblePlant): void {
+    plant.collected = true;
+    this.inventory.add(plant.itemId, 1);
+    this.scene.remove(plant.mesh);
+    this.showPickupLog(`Coletou: ${plant.name}.`);
+  }
+
+  // ---------- Terrain ----------
+
+  private createTerrain(): void {
+    const geo = new THREE.PlaneGeometry(
+      this.terrainSize,
+      this.terrainSize,
+      this.terrainSegments,
+      this.terrainSegments,
+    );
+    geo.rotateX(-Math.PI / 2);
+
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const colors = new Float32Array(pos.count * 3);
+    const color = new THREE.Color();
+
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const z = pos.getZ(i);
+      const h = this.sampleHeight(x, z);
+      pos.setY(i, h);
+
+      const t = THREE.MathUtils.clamp((h + 2) / (this.terrainMaxHeight + 2), 0, 1);
+      if (t < 0.35) {
+        color.setRGB(0.23, 0.32, 0.18);
+      } else if (t < 0.7) {
+        color.setRGB(0.28, 0.38, 0.2);
+      } else {
+        color.setRGB(0.42, 0.4, 0.34);
+      }
+      const variation = (this.noise.noise2D(x * 0.2, z * 0.2) + 1) * 0.04;
+      color.r = THREE.MathUtils.clamp(color.r + variation, 0, 1);
+      color.g = THREE.MathUtils.clamp(color.g + variation, 0, 1);
+      color.b = THREE.MathUtils.clamp(color.b + variation * 0.5, 0, 1);
+
+      colors[i * 3] = color.r;
+      colors[i * 3 + 1] = color.g;
+      colors[i * 3 + 2] = color.b;
+    }
+
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+
+    const groundTexture = this.createGroundTexture();
+    groundTexture.repeat.set(28, 28);
+
+    const mat = new THREE.MeshLambertMaterial({
+      map: groundTexture,
+      vertexColors: true,
+      flatShading: false,
+    });
+
+    this.terrain = new THREE.Mesh(geo, mat);
+    this.terrain.receiveShadow = false;
+    this.scene.add(this.terrain);
+  }
+
+  private sampleHeight(x: number, z: number): number {
+    const base = this.noise.fbm(x * 0.012, z * 0.012, 4, 2.1, 0.55);
+    const hills = this.noise.fbm(x * 0.03 + 100, z * 0.03 + 100, 3, 2.0, 0.5);
+    const detail = this.noise.noise2D(x * 0.08, z * 0.08) * 0.15;
+
+    let h = base * 6.5 + hills * 3.5 + detail;
+
+    // Flatten a small starting clearing around camp/spawn
+    const dist = Math.sqrt((x + 2) * (x + 2) + (z - 4) * (z - 4));
+    const clearing = THREE.MathUtils.smoothstep(dist, 6, 24);
+    h = THREE.MathUtils.lerp(0.6, h, clearing);
+
+    return h;
+  }
+
+  getTerrainHeight(x: number, z: number): number {
+    const half = this.terrainSize / 2 - 1;
+    const cx = THREE.MathUtils.clamp(x, -half, half);
+    const cz = THREE.MathUtils.clamp(z, -half, half);
+    return this.sampleHeight(cx, cz);
+  }
+
+  private confinePlayerToWorld(): void {
+    const half = this.terrainSize / 2 - 4;
+    this.player.position.x = THREE.MathUtils.clamp(this.player.position.x, -half, half);
+    this.player.position.z = THREE.MathUtils.clamp(this.player.position.z, -half, half);
+  }
+
+  // ---------- Props (trees / rocks) ----------
+
+  private createTrees(count: number): void {
+    // We'll build 3 tree archetypes and place them as individual groups merged into instancing per-part.
+    // To keep code simple and still improve visuals, we create 3 instanced sets: pine, broadleaf, tall pine.
+    this.createPineTrees(Math.floor(count * 0.45));
+    this.createBroadleafTrees(Math.floor(count * 0.35));
+    this.createTallPines(Math.floor(count * 0.2));
+  }
+
+
+  private createPineTrees(count: number): void {
+    const trunkGeo = new THREE.CylinderGeometry(0.12, 0.24, 2.0, 6);
+    trunkGeo.translate(0, 1.0, 0);
+    const f1 = new THREE.ConeGeometry(1.15, 1.8, 7);
+    f1.translate(0, 2.0, 0);
+    const f2 = new THREE.ConeGeometry(0.9, 1.5, 7);
+    f2.translate(0, 2.8, 0);
+    const f3 = new THREE.ConeGeometry(0.6, 1.1, 7);
+    f3.translate(0, 3.5, 0);
+
+    const trunkTex = this.createBarkTexture();
+    const foliageTex = this.createFoliageTexture();
+    const trunkMat = new THREE.MeshLambertMaterial({ map: trunkTex, flatShading: true });
+    const foliageMat = new THREE.MeshLambertMaterial({ map: foliageTex, flatShading: true });
+
+    const trunk = new THREE.InstancedMesh(trunkGeo, trunkMat, count);
+    const m1 = new THREE.InstancedMesh(f1, foliageMat, count);
+    const m2 = new THREE.InstancedMesh(f2, foliageMat, count);
+    const m3 = new THREE.InstancedMesh(f3, foliageMat, count);
+
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    let placed = 0;
+    let attempts = 0;
+    while (placed < count && attempts < count * 8) {
+      attempts++;
+      const x = (Math.random() - 0.5) * (this.terrainSize - 10);
+      const z = (Math.random() - 0.5) * (this.terrainSize - 10);
+      if (Math.hypot(x + 2, z - 4) < 12) continue;
+      const y = this.getTerrainHeight(x, z);
+      if (y > 7.8) continue;
+      const s = 0.7 + Math.random() * 0.9;
+      dummy.position.set(x, y, z);
+      dummy.rotation.set((Math.random() - 0.5) * 0.06, Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.06);
+      dummy.scale.setScalar(s);
+      dummy.updateMatrix();
+      trunk.setMatrixAt(placed, dummy.matrix);
+      m1.setMatrixAt(placed, dummy.matrix);
+      m2.setMatrixAt(placed, dummy.matrix);
+      m3.setMatrixAt(placed, dummy.matrix);
+      const g = 0.72 + Math.random() * 0.35;
+      color.setRGB(0.55 * g, 0.78 * g, 0.48 * g);
+      m1.setColorAt(placed, color); m2.setColorAt(placed, color); m3.setColorAt(placed, color);
+      color.setRGB(0.82 + Math.random() * 0.15, 0.72 + Math.random() * 0.1, 0.6);
+      trunk.setColorAt(placed, color);
+      placed++;
+    }
+    for (const m of [trunk, m1, m2, m3]) {
+      m.count = placed;
+      m.instanceMatrix.needsUpdate = true;
+      if (m.instanceColor) m.instanceColor.needsUpdate = true;
+      this.scene.add(m);
+    }
+  }
+
+  private createBroadleafTrees(count: number): void {
+    const trunkGeo = new THREE.CylinderGeometry(0.16, 0.3, 2.4, 6);
+    trunkGeo.translate(0, 1.2, 0);
+    const canopyGeo = new THREE.IcosahedronGeometry(1.25, 0);
+    canopyGeo.translate(0, 3.1, 0);
+    const canopyLowGeo = new THREE.DodecahedronGeometry(1.0, 0);
+    canopyLowGeo.translate(0, 2.35, 0);
+
+    const trunkMat = new THREE.MeshLambertMaterial({ map: this.createBarkTexture(), flatShading: true });
+    const foliageMat = new THREE.MeshLambertMaterial({ map: this.createFoliageTexture(), flatShading: true });
+
+    const trunk = new THREE.InstancedMesh(trunkGeo, trunkMat, count);
+    const c1 = new THREE.InstancedMesh(canopyGeo, foliageMat, count);
+    const c2 = new THREE.InstancedMesh(canopyLowGeo, foliageMat, count);
+
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    let placed = 0; let attempts = 0;
+    while (placed < count && attempts < count * 8) {
+      attempts++;
+      const x = (Math.random() - 0.5) * (this.terrainSize - 10);
+      const z = (Math.random() - 0.5) * (this.terrainSize - 10);
+      if (Math.hypot(x + 2, z - 4) < 12) continue;
+      const y = this.getTerrainHeight(x, z);
+      if (y > 7.2) continue;
+      const s = 0.75 + Math.random() * 1.1;
+      dummy.position.set(x, y, z);
+      dummy.rotation.set((Math.random() - 0.5) * 0.08, Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.08);
+      dummy.scale.set(s * (0.9 + Math.random() * 0.2), s, s * (0.9 + Math.random() * 0.2));
+      dummy.updateMatrix();
+      trunk.setMatrixAt(placed, dummy.matrix);
+      c1.setMatrixAt(placed, dummy.matrix);
+      c2.setMatrixAt(placed, dummy.matrix);
+      const g = 0.7 + Math.random() * 0.4;
+      color.setRGB(0.42 * g, 0.7 * g, 0.32 * g);
+      c1.setColorAt(placed, color);
+      color.setRGB(0.35 * g, 0.62 * g, 0.28 * g);
+      c2.setColorAt(placed, color);
+      color.setRGB(0.75 + Math.random() * 0.15, 0.62 + Math.random() * 0.1, 0.5);
+      trunk.setColorAt(placed, color);
+      placed++;
+    }
+    for (const m of [trunk, c2, c1]) {
+      m.count = placed;
+      m.instanceMatrix.needsUpdate = true;
+      if (m.instanceColor) m.instanceColor.needsUpdate = true;
+      this.scene.add(m);
+    }
+  }
+
+  private createTallPines(count: number): void {
+    const trunkGeo = new THREE.CylinderGeometry(0.14, 0.32, 3.2, 6);
+    trunkGeo.translate(0, 1.6, 0);
+    const f1 = new THREE.ConeGeometry(1.4, 2.0, 7); f1.translate(0, 2.8, 0);
+    const f2 = new THREE.ConeGeometry(1.1, 1.8, 7); f2.translate(0, 3.8, 0);
+    const f3 = new THREE.ConeGeometry(0.75, 1.4, 7); f3.translate(0, 4.7, 0);
+    const f4 = new THREE.ConeGeometry(0.45, 1.0, 7); f4.translate(0, 5.4, 0);
+
+    const trunkMat = new THREE.MeshLambertMaterial({ map: this.createBarkTexture(), flatShading: true });
+    const foliageMat = new THREE.MeshLambertMaterial({ map: this.createFoliageTexture(), flatShading: true });
+    const trunk = new THREE.InstancedMesh(trunkGeo, trunkMat, count);
+    const m1 = new THREE.InstancedMesh(f1, foliageMat, count);
+    const m2 = new THREE.InstancedMesh(f2, foliageMat, count);
+    const m3 = new THREE.InstancedMesh(f3, foliageMat, count);
+    const m4 = new THREE.InstancedMesh(f4, foliageMat, count);
+
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    let placed = 0; let attempts = 0;
+    while (placed < count && attempts < count * 8) {
+      attempts++;
+      const x = (Math.random() - 0.5) * (this.terrainSize - 10);
+      const z = (Math.random() - 0.5) * (this.terrainSize - 10);
+      if (Math.hypot(x + 2, z - 4) < 14) continue;
+      const y = this.getTerrainHeight(x, z);
+      if (y > 7.0) continue;
+      const s = 0.9 + Math.random() * 1.1;
+      dummy.position.set(x, y, z);
+      dummy.rotation.set((Math.random() - 0.5) * 0.05, Math.random() * Math.PI * 2, (Math.random() - 0.5) * 0.05);
+      dummy.scale.setScalar(s);
+      dummy.updateMatrix();
+      for (const m of [trunk, m1, m2, m3, m4]) m.setMatrixAt(placed, dummy.matrix);
+      const g = 0.68 + Math.random() * 0.3;
+      color.setRGB(0.45 * g, 0.7 * g, 0.42 * g);
+      for (const m of [m1, m2, m3, m4]) m.setColorAt(placed, color);
+      color.setRGB(0.78 + Math.random() * 0.15, 0.66 + Math.random() * 0.1, 0.56);
+      trunk.setColorAt(placed, color);
+      placed++;
+    }
+    for (const m of [trunk, m1, m2, m3, m4]) {
+      m.count = placed;
+      m.instanceMatrix.needsUpdate = true;
+      if (m.instanceColor) m.instanceColor.needsUpdate = true;
+      this.scene.add(m);
+    }
+  }
+
+  private createRocks(count: number): void {
+    const geo = new THREE.DodecahedronGeometry(0.7, 0);
+    const tex = this.createRockTexture();
+    const mat = new THREE.MeshLambertMaterial({ map: tex, flatShading: true, color: 0x9a968d });
+    const mesh = new THREE.InstancedMesh(geo, mat, count);
+    const dummy = new THREE.Object3D();
+
+    let placed = 0;
+    let attempts = 0;
+    while (placed < count && attempts < count * 6) {
+      attempts++;
+      const x = (Math.random() - 0.5) * (this.terrainSize - 8);
+      const z = (Math.random() - 0.5) * (this.terrainSize - 8);
+      if (Math.hypot(x + 2, z - 4) < 10) continue;
+      const y = this.getTerrainHeight(x, z);
+      const s = 0.4 + Math.random() * 1.4;
+      dummy.position.set(x, y + s * 0.25, z);
+      dummy.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+      dummy.scale.set(s, s * (0.5 + Math.random() * 0.5), s);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(placed, dummy.matrix);
+      placed++;
+    }
+    mesh.count = placed;
+    mesh.instanceMatrix.needsUpdate = true;
+    this.scene.add(mesh);
+  }
+
+  // ---------- Textures (bitmap, nearest) ----------
+
+  private makeCanvasTexture(
+    size: number,
+    draw: (ctx: CanvasRenderingContext2D, size: number) => void,
+    repeat = false,
+  ): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('2D context unavailable');
+    draw(ctx, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.wrapS = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+    tex.wrapT = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private createGroundTexture(): THREE.CanvasTexture {
+    return this.makeCanvasTexture(128, (ctx, size) => {
+      ctx.fillStyle = '#6a7a52';
+      ctx.fillRect(0, 0, size, size);
+      for (let i = 0; i < 1800; i++) {
+        const x = Math.floor(Math.random() * size);
+        const y = Math.floor(Math.random() * size);
+        const v = Math.random();
+        if (v < 0.33) ctx.fillStyle = '#5f6f46';
+        else if (v < 0.66) ctx.fillStyle = '#7a8a5a';
+        else ctx.fillStyle = '#5a5a3f';
+        ctx.fillRect(x, y, 2, 2);
+      }
+      for (let i = 0; i < 300; i++) {
+        ctx.fillStyle = 'rgba(40,35,25,0.35)';
+        ctx.fillRect(Math.floor(Math.random() * size), Math.floor(Math.random() * size), 1, 1);
+      }
+    }, true);
+  }
+
+  private createBarkTexture(): THREE.CanvasTexture {
+    return this.makeCanvasTexture(64, (ctx, size) => {
+      ctx.fillStyle = '#6b4a2f';
+      ctx.fillRect(0, 0, size, size);
+      for (let y = 0; y < size; y += 4) {
+        for (let x = 0; x < size; x += 2) {
+          const shade = 0.7 + Math.random() * 0.4;
+          const r = Math.floor(90 * shade);
+          const g = Math.floor(58 * shade);
+          const b = Math.floor(36 * shade);
+          ctx.fillStyle = `rgb(${r},${g},${b})`;
+          ctx.fillRect(x + (y % 8 === 0 ? 1 : 0), y, 2, 3);
+        }
+      }
+      for (let i = 0; i < 8; i++) {
+        ctx.fillStyle = 'rgba(30,18,10,0.45)';
+        const x = Math.floor(Math.random() * size);
+        ctx.fillRect(x, 0, 1, size);
+      }
+    }, true);
+  }
+
+  private createFoliageTexture(): THREE.CanvasTexture {
+    return this.makeCanvasTexture(64, (ctx, size) => {
+      ctx.fillStyle = '#3f5f2f';
+      ctx.fillRect(0, 0, size, size);
+      const colors = ['#4f6f38', '#2f4f24', '#5f7a42', '#3a5a2a', '#6a8550'];
+      for (let i = 0; i < 700; i++) {
+        ctx.fillStyle = colors[Math.floor(Math.random() * colors.length)];
+        const x = Math.floor(Math.random() * size);
+        const y = Math.floor(Math.random() * size);
+        const s = 1 + Math.floor(Math.random() * 3);
+        ctx.fillRect(x, y, s, s);
+      }
+    }, true);
+  }
+
+  private createRockTexture(): THREE.CanvasTexture {
+    return this.makeCanvasTexture(64, (ctx, size) => {
+      ctx.fillStyle = '#7a7a74';
+      ctx.fillRect(0, 0, size, size);
+      const colors = ['#8a8a84', '#666660', '#94948e', '#5a5a55'];
+      for (let i = 0; i < 900; i++) {
+        ctx.fillStyle = colors[Math.floor(Math.random() * colors.length)];
+        ctx.fillRect(Math.floor(Math.random() * size), Math.floor(Math.random() * size), 2, 2);
+      }
+    }, true);
+  }
+
+  // ---------- UI ----------
+
+  private showPickupLog(message: string): void {
+    const el = document.getElementById('pickup-log');
+    if (!el) return;
+    const line = document.createElement('div');
+    line.textContent = message;
+    el.prepend(line);
+    // keep last 5
+    while (el.children.length > 5) {
+      el.removeChild(el.lastChild as Node);
+    }
+    setTimeout(() => {
+      if (line.parentElement === el) line.remove();
+    }, 6000);
+  }
+}
