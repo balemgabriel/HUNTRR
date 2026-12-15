@@ -159,6 +159,62 @@ canvas {
   background: #d2b06a;
 }
 
+#minigame {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 10, 8, 0.35);
+  z-index: 30;
+}
+#minigame.hidden { display: none; }
+.mg-panel {
+  width: min(560px, 90vw);
+  background: rgba(20, 18, 14, 0.92);
+  border: 1px solid rgba(201,168,106,0.35);
+  padding: 20px 24px;
+  color: #e7e0c8;
+  text-align: center;
+  font-family: "Courier New", Courier, monospace;
+}
+.mg-title {
+  color: #d6b06a;
+  letter-spacing: 0.2em;
+  margin-bottom: 10px;
+  font-size: 14px;
+}
+.mg-stage { font-size: 13px; margin-bottom: 4px; }
+.mg-animal { font-size: 11px; color: #b9b39a; margin-bottom: 14px; }
+.mg-track {
+  position: relative;
+  height: 22px;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid rgba(255,255,255,0.2);
+  margin: 10px 0;
+  overflow: hidden;
+}
+.mg-safe {
+  position: absolute;
+  top: 0; bottom: 0;
+  left: 40%;
+  width: 20%;
+  background: rgba(120, 180, 90, 0.45);
+  border-left: 1px solid rgba(160,220,120,0.7);
+  border-right: 1px solid rgba(160,220,120,0.7);
+}
+.mg-cursor {
+  position: absolute;
+  top: -2px; bottom: -2px;
+  width: 4px;
+  left: 0%;
+  background: #f2e6c8;
+  box-shadow: 0 0 6px rgba(255,240,200,0.8);
+}
+.mg-quality { font-size: 12px; color: #e8d9a8; margin-top: 8px; }
+.mg-msg { min-height: 20px; font-size: 12px; color: #d8d2bd; margin-top: 8px; }
+.mg-help { font-size: 10px; color: #a9a48f; margin-top: 12px; letter-spacing: 0.05em; }
+
 #overlay {
   position: fixed;
   inset: 0;

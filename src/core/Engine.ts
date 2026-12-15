@@ -82,6 +82,24 @@ export class Engine {
   private bowArrowView!: THREE.Mesh;
   private bowDrawHand!: THREE.Group;
 
+  // Processing minigame
+  private minigame: null | {
+    carcassId: 'carcass_rabbit' | 'carcass_hare' | 'carcass_deer' | 'carcass_moose';
+    label: string;
+    meat: number;
+    pelt: 'pelt_rabbit' | 'pelt_hare' | 'pelt_deer' | 'pelt_moose';
+    quality: number; // 1..3
+    stageIndex: number;
+    cutsDone: number;
+    cutsNeeded: number;
+    cursor: number; // 0..1
+    cursorDir: number;
+    safeStart: number;
+    safeWidth: number;
+    message: string;
+    cooldown: number;
+  } = null;
+
   // Lighting refs for day/night tint
   private hemiLight!: THREE.HemisphereLight;
   private sunLight!: THREE.DirectionalLight;
@@ -157,6 +175,8 @@ export class Engine {
 
     this.resize();
     window.addEventListener('resize', this.resize);
+    window.addEventListener('keydown', (e) => this.onMinigameKey(e));
+    window.addEventListener('mousedown', (e) => this.onMinigameMouse(e));
   }
 
   start(): void {
@@ -179,6 +199,19 @@ export class Engine {
   }
 
   private update(dt: number): void {
+    if (this.minigame) {
+      this.updateMinigame(dt);
+      // keep world ambiance a bit
+      this.updateTime(dt);
+      this.campfire.update(dt);
+      this.updateBowView(dt);
+      // drain input so clicks/presses don't leak into gameplay
+      this.input.consumeFirePress();
+      this.input.consumeFireRelease();
+      this.input.consumeInteractPress();
+      return;
+    }
+
     this.player.update(dt, this.input, (x, z) => this.getTerrainHeight(x, z));
     this.confinePlayerToWorld();
     this.updateTime(dt);
@@ -529,7 +562,7 @@ export class Engine {
   }
 
   private processCarcassAtTable(): void {
-    // Consume one carcass and yield meat+pelt based on species
+    if (this.minigame) return;
     const carcassOrder: Array<{
       id: 'carcass_moose' | 'carcass_deer' | 'carcass_hare' | 'carcass_rabbit';
       meat: number;
@@ -543,14 +576,181 @@ export class Engine {
     ];
     for (const c of carcassOrder) {
       if (this.inventory.has(c.id, 1)) {
-        this.inventory.remove(c.id, 1);
-        this.inventory.add('meat_raw', c.meat);
-        this.inventory.add(c.pelt, 1);
-        this.showPickupLog(`Processou ${c.label.toLowerCase()}: +${c.meat} carne, +1 pele.`);
+        this.startProcessingMinigame(c);
         return;
       }
     }
     this.showPickupLog('Sem carcaça para processar. Cace e colete um animal primeiro.');
+  }
+
+  private startProcessingMinigame(c: {
+    id: 'carcass_moose' | 'carcass_deer' | 'carcass_hare' | 'carcass_rabbit';
+    meat: number;
+    pelt: 'pelt_moose' | 'pelt_deer' | 'pelt_hare' | 'pelt_rabbit';
+    label: string;
+  }): void {
+    // consume carcass now
+    this.inventory.remove(c.id, 1);
+
+    this.minigame = {
+      carcassId: c.id,
+      label: c.label,
+      meat: c.meat,
+      pelt: c.pelt,
+      quality: 3, // starts perfect, mistakes reduce
+      stageIndex: 0,
+      cutsDone: 0,
+      cutsNeeded: this.stageCutsNeeded(0),
+      cursor: 0,
+      cursorDir: 1,
+      safeStart: 0.45,
+      safeWidth: 0.18,
+      message: 'Siga o ritmo e corte na zona segura.',
+      cooldown: 0.2,
+    };
+    this.randomizeSafeZone();
+    this.showMinigame(true);
+    this.renderMinigame();
+    this.showPickupLog(`Iniciou processamento: ${c.label.toLowerCase()}.`);
+  }
+
+  private stageName(stageIndex: number): string {
+    if (stageIndex === 0) return 'Etapa 1/3: Esfolar (tirar a pele)';
+    if (stageIndex === 1) return 'Etapa 2/3: Eviscerar (remover entranhas)';
+    return 'Etapa 3/3: Separar carne e finalizar';
+  }
+
+  private stageCutsNeeded(stageIndex: number): number {
+    if (stageIndex === 0) return 3;
+    if (stageIndex === 1) return 2;
+    return 1;
+  }
+
+  private randomizeSafeZone(): void {
+    if (!this.minigame) return;
+    const w = this.minigame.stageIndex === 0 ? 0.18 : this.minigame.stageIndex === 1 ? 0.22 : 0.26;
+    this.minigame.safeWidth = w;
+    this.minigame.safeStart = 0.15 + Math.random() * (0.7 - w);
+  }
+
+  private showMinigame(show: boolean): void {
+    const el = document.getElementById('minigame');
+    if (!el) return;
+    el.classList.toggle('hidden', !show);
+  }
+
+  private renderMinigame(): void {
+    const mg = this.minigame;
+    if (!mg) return;
+    const stage = document.getElementById('mg-stage');
+    const animal = document.getElementById('mg-animal');
+    const safe = document.getElementById('mg-safe') as HTMLElement | null;
+    const cursor = document.getElementById('mg-cursor') as HTMLElement | null;
+    const quality = document.getElementById('mg-quality');
+    const msg = document.getElementById('mg-msg');
+    if (stage) stage.textContent = `${this.stageName(mg.stageIndex)} (${mg.cutsDone}/${mg.cutsNeeded})`;
+    if (animal) animal.textContent = mg.label;
+    if (safe) {
+      safe.style.left = `${mg.safeStart * 100}%`;
+      safe.style.width = `${mg.safeWidth * 100}%`;
+    }
+    if (cursor) cursor.style.left = `${mg.cursor * 100}%`;
+    if (quality) quality.textContent = `Qualidade da pele: ${'★'.repeat(mg.quality)}${'☆'.repeat(3 - mg.quality)}`;
+    if (msg) msg.textContent = mg.message;
+  }
+
+  private updateMinigame(dt: number): void {
+    const mg = this.minigame;
+    if (!mg) return;
+    mg.cooldown = Math.max(0, mg.cooldown - dt);
+    const speed = mg.stageIndex === 0 ? 0.85 : mg.stageIndex === 1 ? 0.95 : 1.05;
+    mg.cursor += mg.cursorDir * speed * dt;
+    if (mg.cursor >= 1) { mg.cursor = 1; mg.cursorDir = -1; }
+    if (mg.cursor <= 0) { mg.cursor = 0; mg.cursorDir = 1; }
+    this.renderMinigame();
+  }
+
+  private onMinigameKey(e: KeyboardEvent): void {
+    if (!this.minigame) return;
+    if (e.code === 'Escape') {
+      e.preventDefault();
+      this.cancelMinigame();
+      return;
+    }
+    if (e.code === 'Space' || e.code === 'KeyE') {
+      e.preventDefault();
+      this.attemptMinigameCut();
+    }
+  }
+
+  private onMinigameMouse(e: MouseEvent): void {
+    if (!this.minigame) return;
+    if (e.button !== 0) return;
+    this.attemptMinigameCut();
+  }
+
+  private attemptMinigameCut(): void {
+    const mg = this.minigame;
+    if (!mg || mg.cooldown > 0) return;
+    mg.cooldown = 0.18;
+
+    const inSafe = mg.cursor >= mg.safeStart && mg.cursor <= mg.safeStart + mg.safeWidth;
+    if (inSafe) {
+      mg.cutsDone += 1;
+      mg.message = 'Corte limpo.';
+      if (mg.cutsDone >= mg.cutsNeeded) {
+        // next stage or finish
+        if (mg.stageIndex >= 2) {
+          this.finishMinigame();
+          return;
+        } else {
+          mg.stageIndex += 1;
+          mg.cutsDone = 0;
+          mg.cutsNeeded = this.stageCutsNeeded(mg.stageIndex);
+          mg.message = mg.stageIndex === 1
+            ? 'Pele removida. Agora remova as entranhas com cuidado.'
+            : 'Entranhas removidas. Separe a carne para finalizar.';
+          this.randomizeSafeZone();
+        }
+      } else {
+        this.randomizeSafeZone();
+      }
+    } else {
+      // mistake
+      if (mg.stageIndex === 0) {
+        // skinning mistakes damage pelt quality
+        mg.quality = Math.max(1, mg.quality - 1);
+        mg.message = 'Você rasgou a pele! Qualidade reduzida.';
+      } else {
+        mg.message = 'Corte ruim, tente novamente.';
+      }
+      this.randomizeSafeZone();
+    }
+    this.renderMinigame();
+  }
+
+  private finishMinigame(): void {
+    const mg = this.minigame;
+    if (!mg) return;
+    this.minigame = null;
+    this.showMinigame(false);
+
+    // Rewards
+    this.inventory.add('meat_raw', mg.meat);
+    this.inventory.add(mg.pelt, 1);
+    this.inventory.add('entrails', 1);
+
+    this.showPickupLog(`Processamento concluído: ${mg.label.toLowerCase()} • Pele ${'★'.repeat(mg.quality)}${'☆'.repeat(3 - mg.quality)} • +${mg.meat} carne • +1 entranhas.`);
+  }
+
+  private cancelMinigame(): void {
+    const mg = this.minigame;
+    if (!mg) return;
+    // return carcass so player doesn't lose it
+    this.inventory.add(mg.carcassId, 1);
+    this.minigame = null;
+    this.showMinigame(false);
+    this.showPickupLog('Processamento cancelado. A carcaça foi guardada.');
   }
 
   // ---------- Bow first-person view ----------
