@@ -41,6 +41,7 @@ export class InputManager {
   private fireReleased = false;
   private campfirePressed = false;
   private manualCapture = false;
+  private captureBlocked = false;
 
   constructor(canvas: HTMLElement) {
     this.canvas = canvas;
@@ -68,6 +69,7 @@ export class InputManager {
   }
 
   requestLock(): void {
+    if (this.captureBlocked) return;
     this.canvas.focus();
     if (typeof this.canvas.requestPointerLock !== 'function') {
       this.enableManualCapture();
@@ -78,11 +80,11 @@ export class InputManager {
       if (result && typeof (result as Promise<void>).catch === 'function') {
         (result as Promise<void>).catch(() => {
           // Fallback only when pointer lock is explicitly rejected
-          this.enableManualCapture();
+          if (!this.captureBlocked) this.enableManualCapture();
         });
       }
     } catch {
-      this.enableManualCapture();
+      if (!this.captureBlocked) this.enableManualCapture();
     }
   }
 
@@ -95,6 +97,7 @@ export class InputManager {
       this.disableManualCapture();
       return;
     }
+    if (this.captureBlocked) return;
 
     // Try real pointer lock first (prevents cursor escaping the screen).
     if (typeof this.canvas.requestPointerLock !== 'function') {
@@ -105,10 +108,27 @@ export class InputManager {
     try {
       const result = (this.canvas.requestPointerLock as unknown as () => Promise<void> | void)();
       if (result && typeof (result as Promise<void>).catch === 'function') {
-        (result as Promise<void>).catch(() => this.enableManualCapture());
+        (result as Promise<void>).catch(() => { if (!this.captureBlocked) this.enableManualCapture(); });
       }
     } catch {
-      this.enableManualCapture();
+      if (!this.captureBlocked) this.enableManualCapture();
+    }
+  }
+
+  releaseCapture(): void {
+    if (document.pointerLockElement === this.canvas) {
+      document.exitPointerLock();
+    }
+    if (this.manualCapture) {
+      this.disableManualCapture();
+    }
+    this.state.fire = false;
+  }
+
+  setCaptureBlocked(blocked: boolean): void {
+    this.captureBlocked = blocked;
+    if (blocked) {
+      this.releaseCapture();
     }
   }
 

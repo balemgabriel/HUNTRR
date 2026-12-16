@@ -178,6 +178,17 @@ canvas {
   text-align: center;
   font-family: "Courier New", Courier, monospace;
 }
+.mg-panel-wide { width: min(820px, 94vw); }
+#mg-canvas {
+  width: 100%;
+  max-width: 720px;
+  height: auto;
+  background: #2a241c;
+  border: 1px solid rgba(255,255,255,0.12);
+  margin: 10px auto;
+  display: block;
+  cursor: crosshair;
+}
 .mg-title {
   color: #d6b06a;
   letter-spacing: 0.2em;

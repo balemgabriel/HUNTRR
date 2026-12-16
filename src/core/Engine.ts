@@ -88,16 +88,20 @@ export class Engine {
     label: string;
     meat: number;
     pelt: 'pelt_rabbit' | 'pelt_hare' | 'pelt_deer' | 'pelt_moose';
-    quality: number; // 1..3
-    stageIndex: number;
-    cutsDone: number;
-    cutsNeeded: number;
-    cursor: number; // 0..1
-    cursorDir: number;
-    safeStart: number;
-    safeWidth: number;
+    trophy: string | null;
+    quality: number; // 1..3 (stars)
+    stageIndex: number; // 0 incision, 1 pull, 2 collect
     message: string;
-    cooldown: number;
+    pointerX: number;
+    pointerY: number;
+    pointerDown: boolean;
+    incisionProgress: number; // 0..1
+    incisionPoints: Array<{ x: number; y: number }>;
+    pullProgress: number[];
+    activePull: number;
+    parts: Array<{ id: string; label: string; x: number; y: number; w: number; h: number; collected: boolean }>;
+    dragPart: null | { id: string; label: string; x: number; y: number; w: number; h: number; collected: boolean };
+    penaltyCooldown: number;
   } = null;
 
   // Lighting refs for day/night tint
@@ -177,6 +181,8 @@ export class Engine {
     window.addEventListener('resize', this.resize);
     window.addEventListener('keydown', (e) => this.onMinigameKey(e));
     window.addEventListener('mousedown', (e) => this.onMinigameMouse(e));
+    window.addEventListener('mousemove', (e) => this.onMinigameMouseMove(e));
+    window.addEventListener('mouseup', (e) => this.onMinigameMouseUp(e));
   }
 
   start(): void {
@@ -561,6 +567,7 @@ export class Engine {
     this.showPickupLog(`Você descansou no acampamento. Agora são ${this.formatTime()}.`);
   }
 
+
   private processCarcassAtTable(): void {
     if (this.minigame) return;
     const carcassOrder: Array<{
@@ -568,11 +575,12 @@ export class Engine {
       meat: number;
       pelt: 'pelt_moose' | 'pelt_deer' | 'pelt_hare' | 'pelt_rabbit';
       label: string;
+      trophy?: string;
     }> = [
-      { id: 'carcass_moose', meat: 5, pelt: 'pelt_moose', label: 'Carcaça de alce' },
-      { id: 'carcass_deer', meat: 3, pelt: 'pelt_deer', label: 'Carcaça de cervo' },
-      { id: 'carcass_hare', meat: 1, pelt: 'pelt_hare', label: 'Carcaça de lebre' },
-      { id: 'carcass_rabbit', meat: 1, pelt: 'pelt_rabbit', label: 'Carcaça de coelho' },
+      { id: 'carcass_moose', meat: 5, pelt: 'pelt_moose', label: 'Carca?a de alce', trophy: 'Chifres de alce' },
+      { id: 'carcass_deer', meat: 3, pelt: 'pelt_deer', label: 'Carca?a de cervo', trophy: 'Galhada de cervo' },
+      { id: 'carcass_hare', meat: 1, pelt: 'pelt_hare', label: 'Carca?a de lebre' },
+      { id: 'carcass_rabbit', meat: 1, pelt: 'pelt_rabbit', label: 'Carca?a de coelho' },
     ];
     for (const c of carcassOrder) {
       if (this.inventory.has(c.id, 1)) {
@@ -580,7 +588,7 @@ export class Engine {
         return;
       }
     }
-    this.showPickupLog('Sem carcaça para processar. Cace e colete um animal primeiro.');
+    this.showPickupLog('Sem carca?a para processar. Cace e colete um animal primeiro.');
   }
 
   private startProcessingMinigame(c: {
@@ -588,49 +596,64 @@ export class Engine {
     meat: number;
     pelt: 'pelt_moose' | 'pelt_deer' | 'pelt_hare' | 'pelt_rabbit';
     label: string;
+    trophy?: string;
   }): void {
-    // consume carcass now
     this.inventory.remove(c.id, 1);
-
+    this.input.setCaptureBlocked(true);
     this.minigame = {
       carcassId: c.id,
       label: c.label,
       meat: c.meat,
       pelt: c.pelt,
-      quality: 3, // starts perfect, mistakes reduce
+      trophy: c.trophy ?? null,
+      quality: 3,
       stageIndex: 0,
-      cutsDone: 0,
-      cutsNeeded: this.stageCutsNeeded(0),
-      cursor: 0,
-      cursorDir: 1,
-      safeStart: 0.45,
-      safeWidth: 0.18,
-      message: 'Siga o ritmo e corte na zona segura.',
-      cooldown: 0.2,
+      message: 'Segure o clique e siga a linha de incisão.',
+      pointerX: 0.3,
+      pointerY: 0.58,
+      pointerDown: false,
+      incisionProgress: 0,
+      incisionPoints: this.makeIncisionPath(),
+      pullProgress: [0, 0, 0],
+      activePull: -1,
+      parts: [
+        { id: 'entrails', label: 'Entranhas', x: 0.52, y: 0.55, w: 0.12, h: 0.10, collected: false },
+        { id: 'meat', label: 'Carne', x: 0.38, y: 0.46, w: 0.10, h: 0.08, collected: false },
+        { id: 'meat2', label: 'Carne', x: 0.62, y: 0.46, w: 0.10, h: 0.08, collected: false },
+      ],
+      dragPart: null,
+      penaltyCooldown: 0,
     };
-    this.randomizeSafeZone();
+    // add trophy part for larger animals
+    if (c.trophy) {
+      this.minigame.parts.push({ id: 'trophy', label: c.trophy, x: 0.50, y: 0.28, w: 0.10, h: 0.08, collected: false });
+    }
+    // add extra meat for larger animals
+    if (c.meat >= 3) {
+      this.minigame.parts.push({ id: 'meat3', label: 'Carne', x: 0.50, y: 0.64, w: 0.10, h: 0.08, collected: false });
+    }
     this.showMinigame(true);
     this.renderMinigame();
     this.showPickupLog(`Iniciou processamento: ${c.label.toLowerCase()}.`);
   }
 
+  private makeIncisionPath(): Array<{x:number;y:number}> {
+    // Normalized points over the carcass silhouette
+    return [
+      { x: 0.30, y: 0.58 },
+      { x: 0.36, y: 0.55 },
+      { x: 0.42, y: 0.53 },
+      { x: 0.50, y: 0.52 },
+      { x: 0.58, y: 0.53 },
+      { x: 0.64, y: 0.55 },
+      { x: 0.70, y: 0.58 },
+    ];
+  }
+
   private stageName(stageIndex: number): string {
-    if (stageIndex === 0) return 'Etapa 1/3: Esfolar (tirar a pele)';
-    if (stageIndex === 1) return 'Etapa 2/3: Eviscerar (remover entranhas)';
-    return 'Etapa 3/3: Separar carne e finalizar';
-  }
-
-  private stageCutsNeeded(stageIndex: number): number {
-    if (stageIndex === 0) return 3;
-    if (stageIndex === 1) return 2;
-    return 1;
-  }
-
-  private randomizeSafeZone(): void {
-    if (!this.minigame) return;
-    const w = this.minigame.stageIndex === 0 ? 0.18 : this.minigame.stageIndex === 1 ? 0.22 : 0.26;
-    this.minigame.safeWidth = w;
-    this.minigame.safeStart = 0.15 + Math.random() * (0.7 - w);
+    if (stageIndex === 0) return 'Etapa 1/3: Incisão inicial (abrir o couro)';
+    if (stageIndex === 1) return 'Etapa 2/3: Separar e puxar o couro';
+    return 'Etapa 3/3: Evisceração e coleta de partes';
   }
 
   private showMinigame(show: boolean): void {
@@ -639,35 +662,252 @@ export class Engine {
     el.classList.toggle('hidden', !show);
   }
 
+  private getMinigameCanvas(): HTMLCanvasElement | null {
+    return document.getElementById('mg-canvas') as HTMLCanvasElement | null;
+  }
+
+  private getCanvasPos(e: MouseEvent, allowOutside = false): { x: number; y: number } | null {
+    const canvas = this.getMinigameCanvas();
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+    if (!inside && !allowOutside) return null;
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
+  }
+
   private renderMinigame(): void {
-    const mg = this.minigame;
+    const mg: any = this.minigame;
     if (!mg) return;
     const stage = document.getElementById('mg-stage');
     const animal = document.getElementById('mg-animal');
-    const safe = document.getElementById('mg-safe') as HTMLElement | null;
-    const cursor = document.getElementById('mg-cursor') as HTMLElement | null;
     const quality = document.getElementById('mg-quality');
     const msg = document.getElementById('mg-msg');
-    if (stage) stage.textContent = `${this.stageName(mg.stageIndex)} (${mg.cutsDone}/${mg.cutsNeeded})`;
+    if (stage) stage.textContent = this.stageName(mg.stageIndex);
     if (animal) animal.textContent = mg.label;
-    if (safe) {
-      safe.style.left = `${mg.safeStart * 100}%`;
-      safe.style.width = `${mg.safeWidth * 100}%`;
-    }
-    if (cursor) cursor.style.left = `${mg.cursor * 100}%`;
-    if (quality) quality.textContent = `Qualidade da pele: ${'★'.repeat(mg.quality)}${'☆'.repeat(3 - mg.quality)}`;
+    if (quality) quality.textContent = `Qualidade da pele: ${'*'.repeat(mg.quality)}${'-'.repeat(3 - mg.quality)} (${mg.quality}/3)`;
     if (msg) msg.textContent = mg.message;
+
+    const canvas = this.getMinigameCanvas();
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const W = canvas.width;
+    const H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+
+    // background
+    ctx.fillStyle = '#2b241c';
+    ctx.fillRect(0, 0, W, H);
+
+    // table/ground
+    ctx.fillStyle = '#3a2f24';
+    ctx.fillRect(0, H * 0.72, W, H * 0.28);
+
+    // carcass silhouette (simple)
+    this.drawCarcass(ctx, W, H, mg);
+
+    if (mg.stageIndex === 0) this.drawIncisionStage(ctx, W, H, mg);
+    else if (mg.stageIndex === 1) this.drawPullStage(ctx, W, H, mg);
+    else this.drawPartsStage(ctx, W, H, mg);
+
+    // knife cursor
+    const kx = mg.pointerX * W;
+    const ky = mg.pointerY * H;
+    ctx.save();
+    ctx.translate(kx, ky);
+    ctx.rotate(-0.7);
+    ctx.fillStyle = '#d8d2c8';
+    ctx.fillRect(-2, -18, 4, 22);
+    ctx.fillStyle = '#7a5a3a';
+    ctx.fillRect(-3, 4, 6, 14);
+    ctx.restore();
+  }
+
+  private drawCarcass(ctx: CanvasRenderingContext2D, W: number, H: number, mg: any): void {
+    const cx = W * 0.5;
+    const cy = H * 0.56;
+    const rw = W * 0.26;
+    const rh = H * 0.18;
+    // body
+    ctx.fillStyle = '#7a5a42';
+    this.roundRect(ctx, cx - rw, cy - rh, rw * 2, rh * 2, 28);
+    ctx.fill();
+    // belly
+    ctx.fillStyle = '#9a7a5f';
+    this.roundRect(ctx, cx - rw * 0.75, cy - rh * 0.55, rw * 1.5, rh * 1.1, 20);
+    ctx.fill();
+    // head
+    ctx.fillStyle = '#6f523d';
+    ctx.fillRect(cx + rw * 0.75, cy - rh * 0.45, rw * 0.45, rh * 0.7);
+    // legs
+    ctx.fillStyle = '#5a4332';
+    const legY = cy + rh * 0.6;
+    for (const lx of [-0.55, -0.2, 0.15, 0.5]) {
+      ctx.fillRect(cx + rw * lx, legY, rw * 0.12, rh * 0.75);
+    }
+    // incision opening (after stage 0 progress)
+    if (mg.stageIndex > 0 || mg.incisionProgress > 0) {
+      const p = mg.incisionProgress;
+      ctx.strokeStyle = '#cfa7a0';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      const pts = mg.incisionPoints;
+      const max = Math.max(1, Math.floor((pts.length - 1) * p));
+      ctx.moveTo(pts[0].x * W, pts[0].y * H);
+      for (let i = 1; i <= max; i++) ctx.lineTo(pts[i].x * W, pts[i].y * H);
+      ctx.stroke();
+    }
+  }
+
+  private roundRect(ctx: CanvasRenderingContext2D, x:number,y:number,w:number,h:number,r:number) {
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+  }
+
+  private drawIncisionStage(ctx: CanvasRenderingContext2D, W: number, H: number, mg: any): void {
+    const pts = mg.incisionPoints;
+    // dashed guide
+    ctx.save();
+    ctx.setLineDash([10, 8]);
+    ctx.strokeStyle = '#f0e2b8';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x * W, pts[0].y * H);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x * W, pts[i].y * H);
+    ctx.stroke();
+    ctx.restore();
+
+    // progress
+    const p = mg.incisionProgress;
+    const max = (pts.length - 1) * p;
+    ctx.strokeStyle = '#ffcf7a';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x * W, pts[0].y * H);
+    for (let i = 1; i < pts.length; i++) {
+      if (i - 1 <= max) {
+        const t = Math.min(1, Math.max(0, max - (i - 1)));
+        const ax = pts[i-1].x + (pts[i].x - pts[i-1].x) * t;
+        const ay = pts[i-1].y + (pts[i].y - pts[i-1].y) * t;
+        ctx.lineTo(ax * W, ay * H);
+      }
+    }
+    ctx.stroke();
+
+    // start/end markers
+    ctx.fillStyle = '#bfe08a';
+    ctx.beginPath(); ctx.arc(pts[0].x*W, pts[0].y*H, 6, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#e0b08a';
+    ctx.beginPath(); ctx.arc(pts[pts.length-1].x*W, pts[pts.length-1].y*H, 6, 0, Math.PI*2); ctx.fill();
+
+    ctx.fillStyle = '#e8dcc2';
+    ctx.font = '16px Courier New';
+    ctx.fillText('Segure o clique e arraste a faca pela linha tracejada', W*0.17, H*0.16);
+  }
+
+  private getPullZones() {
+    return [
+      { x: 0.38, y: 0.44, tx: 0.22, ty: 0.34, label: 'Puxar couro' },
+      { x: 0.62, y: 0.44, tx: 0.78, ty: 0.34, label: 'Puxar couro' },
+      { x: 0.50, y: 0.62, tx: 0.50, ty: 0.82, label: 'Puxar couro' },
+    ];
+  }
+
+  private drawPullStage(ctx: CanvasRenderingContext2D, W: number, H: number, mg: any): void {
+    // Three pull zones
+    const zones = this.getPullZones();
+    ctx.fillStyle = '#e8dcc2';
+    ctx.font = '16px Courier New';
+    ctx.fillText('Clique e arraste as abas do couro para fora', W*0.24, H*0.16);
+
+    zones.forEach((z, i) => {
+      const done = mg.pullProgress[i] >= 1;
+      // target
+      ctx.strokeStyle = done ? '#9fd27a' : '#d8c88a';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(z.tx*W-28, z.ty*H-18, 56, 36);
+      // source handle
+      const px = z.x + (z.tx - z.x) * mg.pullProgress[i];
+      const py = z.y + (z.ty - z.y) * mg.pullProgress[i];
+      ctx.fillStyle = done ? '#9fd27a' : '#d2a86a';
+      ctx.beginPath(); ctx.arc(px*W, py*H, 14, 0, Math.PI*2); ctx.fill();
+      ctx.strokeStyle = '#f0e6d0';
+      ctx.beginPath(); ctx.moveTo(z.x*W, z.y*H); ctx.lineTo(px*W, py*H); ctx.stroke();
+    });
+  }
+
+  private drawPartsStage(ctx: CanvasRenderingContext2D, W: number, H: number, mg: any): void {
+    // collection box
+    ctx.strokeStyle = '#cdbb8a';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(W*0.78, H*0.28, W*0.16, H*0.44);
+    ctx.fillStyle = '#e8dcc2';
+    ctx.font = '14px Courier New';
+    ctx.fillText('Coletar', W*0.81, H*0.25);
+
+    ctx.font = '16px Courier New';
+    ctx.fillText('Arraste as partes para a caixa de coleta', W*0.24, H*0.16);
+
+    for (const part of mg.parts) {
+      if (part.collected) continue;
+      ctx.fillStyle = part.id === 'entrails' ? '#8a5a5a' : part.id === 'trophy' ? '#c8b07a' : '#b06a5a';
+      ctx.fillRect(part.x*W - part.w*W/2, part.y*H - part.h*H/2, part.w*W, part.h*H);
+      ctx.fillStyle = '#f2ead8';
+      ctx.font = '12px Courier New';
+      ctx.fillText(part.label, part.x*W - part.w*W/2 + 4, part.y*H + 4);
+    }
   }
 
   private updateMinigame(dt: number): void {
-    const mg = this.minigame;
+    const mg: any = this.minigame;
     if (!mg) return;
-    mg.cooldown = Math.max(0, mg.cooldown - dt);
-    const speed = mg.stageIndex === 0 ? 0.85 : mg.stageIndex === 1 ? 0.95 : 1.05;
-    mg.cursor += mg.cursorDir * speed * dt;
-    if (mg.cursor >= 1) { mg.cursor = 1; mg.cursorDir = -1; }
-    if (mg.cursor <= 0) { mg.cursor = 0; mg.cursorDir = 1; }
+    mg.penaltyCooldown = Math.max(0, mg.penaltyCooldown - dt);
+
+    if (mg.stageIndex === 0 && mg.pointerDown) {
+      // advance incision when pointer near current path segment
+      const pts = mg.incisionPoints;
+      const totalSegs = pts.length - 1;
+      const targetIndex = Math.min(totalSegs - 1, Math.floor(mg.incisionProgress * totalSegs));
+      const a = pts[targetIndex];
+      const b = pts[targetIndex + 1];
+      const px = mg.pointerX; const py = mg.pointerY;
+      const dist = this.distanceToSegment(px, py, a.x, a.y, b.x, b.y);
+      // also require moving forward
+      const toEndX = b.x - px; const toEndY = b.y - py;
+      if (dist < 0.05) {
+        mg.incisionProgress = Math.min(1, mg.incisionProgress + dt * 0.28);
+        mg.message = 'Bom corte... mantenha o tra?ado.';
+        if (mg.incisionProgress >= 1) {
+          mg.stageIndex = 1;
+          mg.pointerDown = false;
+          mg.message = 'Incis?o completa. Agora puxe o couro pelas abas.';
+        }
+      } else if (dist > 0.09 && mg.penaltyCooldown <= 0) {
+        mg.quality = Math.max(1, mg.quality - 1);
+        mg.penaltyCooldown = 0.8;
+        mg.message = 'Voc? saiu da linha e rasgou a pele (-1?).';
+      }
+      void toEndX; void toEndY;
+    }
+
     this.renderMinigame();
+  }
+
+  private distanceToSegment(px:number,py:number,ax:number,ay:number,bx:number,by:number): number {
+    const abx = bx-ax, aby = by-ay;
+    const apx = px-ax, apy = py-ay;
+    const ab2 = abx*abx + aby*aby || 1;
+    let t = (apx*abx + apy*aby) / ab2;
+    t = Math.max(0, Math.min(1, t));
+    const cx = ax + abx*t, cy = ay + aby*t;
+    return Math.hypot(px-cx, py-cy);
   }
 
   private onMinigameKey(e: KeyboardEvent): void {
@@ -677,82 +917,144 @@ export class Engine {
       this.cancelMinigame();
       return;
     }
-    if (e.code === 'Space' || e.code === 'KeyE') {
-      e.preventDefault();
-      this.attemptMinigameCut();
-    }
   }
 
   private onMinigameMouse(e: MouseEvent): void {
-    if (!this.minigame) return;
+    const mg: any = this.minigame;
+    if (!mg) return;
     if (e.button !== 0) return;
-    this.attemptMinigameCut();
+    const pos = this.getCanvasPos(e);
+    if (!pos) return;
+    mg.pointerX = pos.x; mg.pointerY = pos.y;
+    mg.pointerDown = true;
+
+    if (mg.stageIndex === 1) {
+      const zones = this.getPullZones();
+      let best = -1;
+      let bestD = 999;
+      zones.forEach((z, i) => {
+        if (mg.pullProgress[i] >= 1) return;
+        const d = Math.hypot(pos.x - z.x, pos.y - z.y);
+        if (d < 0.1 && d < bestD) {
+          best = i;
+          bestD = d;
+        }
+      });
+      mg.activePull = best;
+    }
+
+    if (mg.stageIndex === 2) {
+      // pick part
+      for (const part of mg.parts) {
+        if (part.collected) continue;
+        if (Math.abs(pos.x - part.x) < part.w / 2 && Math.abs(pos.y - part.y) < part.h / 2) {
+          mg.dragPart = part;
+          break;
+        }
+      }
+    }
   }
 
-  private attemptMinigameCut(): void {
-    const mg = this.minigame;
-    if (!mg || mg.cooldown > 0) return;
-    mg.cooldown = 0.18;
+  private onMinigameMouseMove(e: MouseEvent): void {
+    const mg: any = this.minigame;
+    if (!mg) return;
+    const pos = this.getCanvasPos(e, mg.pointerDown);
+    if (!pos) return;
+    mg.pointerX = pos.x; mg.pointerY = pos.y;
 
-    const inSafe = mg.cursor >= mg.safeStart && mg.cursor <= mg.safeStart + mg.safeWidth;
-    if (inSafe) {
-      mg.cutsDone += 1;
-      mg.message = 'Corte limpo.';
-      if (mg.cutsDone >= mg.cutsNeeded) {
-        // next stage or finish
-        if (mg.stageIndex >= 2) {
+    if (mg.stageIndex === 1 && mg.pointerDown) {
+      const zones = this.getPullZones();
+      if (mg.activePull < 0) {
+        // pick nearest source handle
+        let best = -1;
+        let bestD = 999;
+        zones.forEach((z, i) => {
+          if (mg.pullProgress[i] >= 1) return;
+          const currentX = z.x + (z.tx - z.x) * mg.pullProgress[i];
+          const currentY = z.y + (z.ty - z.y) * mg.pullProgress[i];
+          const d = Math.hypot(pos.x - currentX, pos.y - currentY);
+          if (d < 0.12 && d < bestD) {
+            best = i;
+            bestD = d;
+          }
+        });
+        mg.activePull = best;
+      }
+      if (mg.activePull >= 0) {
+        const z = zones[mg.activePull];
+        // progress based on movement toward target
+        const total = Math.hypot(z.tx - z.x, z.ty - z.y) || 1;
+        const proj = ((pos.x - z.x) * (z.tx - z.x) + (pos.y - z.y) * (z.ty - z.y)) / (total * total);
+        mg.pullProgress[mg.activePull] = Math.max(mg.pullProgress[mg.activePull], Math.min(1, proj));
+        if (mg.pullProgress[mg.activePull] >= 1) {
+          mg.pullProgress[mg.activePull] = 1;
+          mg.activePull = -1;
+          mg.message = 'Aba do couro separada.';
+          if (mg.pullProgress.every((p: number) => p >= 1)) {
+            mg.stageIndex = 2;
+            mg.pointerDown = false;
+            mg.message = 'Couro removido. Arraste as partes para a caixa.';
+          }
+        }
+      }
+    }
+
+    if (mg.stageIndex === 2 && mg.pointerDown && mg.dragPart) {
+      mg.dragPart.x = pos.x;
+      mg.dragPart.y = pos.y;
+    }
+  }
+
+  private onMinigameMouseUp(e: MouseEvent): void {
+    const mg: any = this.minigame;
+    if (!mg) return;
+    if (e.button !== 0) return;
+    mg.pointerDown = false;
+    mg.activePull = -1;
+
+    if (mg.stageIndex === 2 && mg.dragPart) {
+      const part = mg.dragPart;
+      // collection box area
+      if (part.x > 0.78 && part.x < 0.94 && part.y > 0.28 && part.y < 0.72) {
+        part.collected = true;
+        mg.message = `Coletado: ${part.label}.`;
+        if (mg.parts.every((p:any)=>p.collected)) {
           this.finishMinigame();
           return;
-        } else {
-          mg.stageIndex += 1;
-          mg.cutsDone = 0;
-          mg.cutsNeeded = this.stageCutsNeeded(mg.stageIndex);
-          mg.message = mg.stageIndex === 1
-            ? 'Pele removida. Agora remova as entranhas com cuidado.'
-            : 'Entranhas removidas. Separe a carne para finalizar.';
-          this.randomizeSafeZone();
         }
-      } else {
-        this.randomizeSafeZone();
       }
-    } else {
-      // mistake
-      if (mg.stageIndex === 0) {
-        // skinning mistakes damage pelt quality
-        mg.quality = Math.max(1, mg.quality - 1);
-        mg.message = 'Você rasgou a pele! Qualidade reduzida.';
-      } else {
-        mg.message = 'Corte ruim, tente novamente.';
-      }
-      this.randomizeSafeZone();
+      mg.dragPart = null;
     }
-    this.renderMinigame();
   }
 
   private finishMinigame(): void {
-    const mg = this.minigame;
+    const mg: any = this.minigame;
     if (!mg) return;
     this.minigame = null;
     this.showMinigame(false);
+    this.input.setCaptureBlocked(false);
 
     // Rewards
     this.inventory.add('meat_raw', mg.meat);
     this.inventory.add(mg.pelt, 1);
     this.inventory.add('entrails', 1);
+    if (mg.trophy) {
+      this.showPickupLog(`Troféu obtido: ${mg.trophy}.`);
+    }
 
-    this.showPickupLog(`Processamento concluído: ${mg.label.toLowerCase()} • Pele ${'★'.repeat(mg.quality)}${'☆'.repeat(3 - mg.quality)} • +${mg.meat} carne • +1 entranhas.`);
+    this.showPickupLog(`Processamento concluído: ${mg.label.toLowerCase()} | Pele ${'*'.repeat(mg.quality)}${'-'.repeat(3 - mg.quality)} | +${mg.meat} carne + 1 entranhas.`);
   }
 
   private cancelMinigame(): void {
-    const mg = this.minigame;
+    const mg: any = this.minigame;
     if (!mg) return;
     // return carcass so player doesn't lose it
     this.inventory.add(mg.carcassId, 1);
     this.minigame = null;
     this.showMinigame(false);
+    this.input.setCaptureBlocked(false);
     this.showPickupLog('Processamento cancelado. A carcaça foi guardada.');
   }
-
   // ---------- Bow first-person view ----------
 
   private createBowView(): void {
