@@ -9,8 +9,9 @@ import { Camp } from '../entities/Camp';
 import { Campfire } from '../entities/Campfire';
 import { Animal, type AnimalSpecies } from '../entities/Animal';
 import { Inventory } from '../systems/Inventory';
-import { WeaponSystem } from '../systems/WeaponSystem';
+import { AMMO_DEFS, WeaponSystem, type AmmoDef } from '../systems/WeaponSystem';
 import { createRetroPostProcessShader } from '../shaders/RetroPostProcess';
+import { WindSystem } from '../systems/WindSystem';
 
 interface Projectile {
   mesh: THREE.Mesh;
@@ -18,6 +19,8 @@ interface Projectile {
   gravity: number;
   life: number;
   damage: number;
+  drawPower: number; // 0..1 (bow draw tension), 1 for non-bow projectiles
+  peltPenalty: number;
 }
 
 interface CollectiblePlant {
@@ -36,7 +39,7 @@ export class Engine {
   readonly input: InputManager;
   readonly player: Player;
   readonly inventory = new Inventory();
-  readonly weapons = new WeaponSystem();
+  readonly weapons: WeaponSystem;
 
   private readonly composer: EffectComposer;
   private readonly retroPass: ShaderPass;
@@ -57,8 +60,14 @@ export class Engine {
   // World
   private camp!: Camp;
   private campfire!: Campfire;
+  private readonly wind: WindSystem;
   private readonly animals: Animal[] = [];
   private readonly projectiles: Projectile[] = [];
+  private readonly odorSources: Array<{ pos: THREE.Vector3; radius: number; timeLeft: number; type: 'blood' | 'bait' }> = [];
+  private readonly baitPickups: Array<{ mesh: THREE.Group; pos: THREE.Vector3; timeLeft: number }> = [];
+  private readonly beltAnimals: Animal[] = [];
+  private shoulderedAnimal: Animal | null = null;
+  private readonly carryVisuals: THREE.Group[] = [];
   private readonly plants: CollectiblePlant[] = [];
   private readonly firewoodPickups: Array<{ mesh: THREE.Group; position: THREE.Vector3; collected: boolean }> = [];
   private nextPlantId = 1;
@@ -81,6 +90,15 @@ export class Engine {
   private bowString!: THREE.Line;
   private bowArrowView!: THREE.Mesh;
   private bowDrawHand!: THREE.Group;
+
+  // Rifle first-person view / feedback
+  private rifleView!: THREE.Group;
+  private rifleMagazineView!: THREE.Mesh;
+  private rifleFlashView!: THREE.Mesh;
+  private rifleRecoil = 0;
+  private rifleFlashTimer = 0;
+  private shotNoiseTimer = 0;
+  private shotNoiseRadius = 0;
 
   // Processing minigame
   private minigame: null | {
@@ -141,8 +159,10 @@ export class Engine {
 
     // Player
     this.player = new Player(this.camera);
+    this.weapons = new WeaponSystem(this.inventory);
     this.scene.add(this.player.yaw);
     this.createBowView();
+    this.createRifleView();
 
     // Lights
     this.setupLights();
@@ -156,6 +176,7 @@ export class Engine {
     this.createFirewoodPickups(35);
     this.createLandmarks();
     this.createCamp();
+    this.wind = new WindSystem(this.scene);
     this.spawnAnimals();
 
     // Place player near camp
@@ -169,6 +190,21 @@ export class Engine {
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(renderPass);
     this.composer.addPass(this.retroPass);
+
+    // Initial field kit: enough variety to experiment with ammo right away.
+    this.inventory.add('arrow_wood', 18);
+    this.inventory.add('arrow_broad', 6);
+    this.inventory.add('arrow_light', 10);
+    this.inventory.add('round_standard', 30);
+    this.inventory.add('round_soft', 10);
+    this.inventory.add('round_fmj', 12);
+
+    // Start ready to hunt: one arrow nocked and a full magazine.
+    this.inventory.remove('arrow_wood', 1);
+    this.weapons.loadedAmmo.bow = 'arrow_wood';
+    this.inventory.remove('round_standard', 5);
+    this.weapons.loadedAmmo.rifle = 'round_standard';
+    this.weapons.magazine = 5;
 
     // Initial UI
     this.inventory.render();
@@ -210,6 +246,9 @@ export class Engine {
       // keep world ambiance a bit
       this.updateTime(dt);
       this.campfire.update(dt);
+      this.wind.update(dt, this.player.position);
+      this.updateWindUi();
+      this.updateOdorSources(dt);
       this.updateBowView(dt);
       // drain input so clicks/presses don't leak into gameplay
       this.input.consumeFirePress();
@@ -219,13 +258,23 @@ export class Engine {
     }
 
     this.player.update(dt, this.input, (x, z) => this.getTerrainHeight(x, z));
+    this.applyShotNoise(dt);
     this.confinePlayerToWorld();
     this.updateTime(dt);
+    this.wind.update(dt, this.player.position);
+    this.updateWindUi();
+    this.updateOdorSources(dt);
     this.updateAnimals(dt);
     this.updateProjectiles(dt);
+
+    const reloadMessage = this.weapons.updateReload(dt);
+    if (reloadMessage) this.showPickupLog(reloadMessage);
+
     this.handleWeaponInput();
     this.updateBowDraw(dt);
     this.updateBowView(dt);
+    this.updateRifleView(dt);
+    this.weapons.render(this.getAimStatus());
     this.handleInteraction();
     this.updateInteractionPrompt();
     this.campfire.update(dt);
@@ -291,6 +340,28 @@ export class Engine {
     if (el) el.textContent = this.formatTime();
   }
 
+  private updateWindUi(): void {
+    const el = document.getElementById('status-wind');
+    if (!el) return;
+
+    // Wind direction is where wind BLOWS TO. Show arrow relative to player facing.
+    const wind = this.wind.getDirectionXZ();
+    const windAngle = Math.atan2(wind.x, wind.y); // world angle
+    const rel = windAngle - this.player.yaw.rotation.y;
+    const arrows = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
+    const idx = (Math.round(rel / (Math.PI / 4)) + 8) % 8;
+    const arrow = arrows[idx];
+
+    const pct = Math.round(this.wind.strength * 100);
+    let label = 'Fraco';
+    if (pct >= 70) label = 'Forte';
+    else if (pct >= 40) label = 'Médio';
+
+    // Helpful hint: arrow shows where scent will travel
+    el.textContent = `Vento ${arrow} ${label} (${pct}%)`;
+    el.title = 'A seta mostra para onde o vento sopra (seu cheiro vai nessa direção).';
+  }
+
   private applyTimeOfDayLighting(): void {
     // Simple day/night curve
     const t = this.timeOfDay;
@@ -334,10 +405,10 @@ export class Engine {
     if (!this.input.consumeInteractPress()) return;
     if (!this.input.state.pointerLocked) return;
 
-    // Priority: dead animal harvest
+    // Priority: pick up dead animal (belt for small, shoulder for large)
     const dead = this.getNearbyDeadAnimal();
     if (dead) {
-      this.harvestAnimal(dead);
+      this.pickUpDeadAnimal(dead);
       return;
     }
 
@@ -377,7 +448,7 @@ export class Engine {
     } else if (interactable.id === 'skin') {
       this.processCarcassAtTable();
     } else if (interactable.id === 'weapons') {
-      this.showPickupLog('Mesa de armas: [1] Arco  [2] Rifle  [R] Limpar arma equipada');
+      this.showPickupLog('Mesa de armas: [1] Arco [2] Rifle | [Q] munição | [R] recarregar | [C] limpar/reabastecer');
     } else if (interactable.id === 'firewood') {
       this.takeWoodFromPile();
     }
@@ -394,13 +465,24 @@ export class Engine {
       this.weapons.equip('rifle');
       this.showPickupLog('Equipou: Rifle .30 (mais potente, danifica a pele).');
     }
+    if (this.input.consumeAmmoPress()) {
+      this.cancelBowDraw();
+      const message = this.weapons.selectNextAmmo();
+      if (message) this.showPickupLog(message);
+    }
+
+    if (this.input.consumeReloadPress()) {
+      this.beginReload();
+    }
+
     if (this.input.consumeCleanPress()) {
       const nearWeaponTable = this.isNearCampInteractable('weapons');
       if (nearWeaponTable) {
         this.weapons.cleanCurrent(100);
-        this.showPickupLog('Arma limpa e lubrificada.');
+        const restock = this.weapons.restockSelected();
+        this.showPickupLog(`Arma limpa e lubrificada. ${restock}.`);
       } else {
-        this.showPickupLog('Vá até a mesa de armas no acampamento para limpar a arma.');
+        this.showPickupLog('Vá até a mesa de armas no acampamento para limpar/reabastecer.');
       }
     }
 
@@ -415,6 +497,18 @@ export class Engine {
       } else {
         this.showPickupLog('Aproxime-se da fogueira do acampamento para acender/apagar.');
       }
+    }
+
+    if (this.input.consumeBaitPress()) {
+      this.dropBait();
+    }
+
+    if (this.input.consumeDropPress()) {
+      this.dropCarriedAnimal();
+    }
+
+    if (this.bowDrawing && !this.input.state.pointerLocked) {
+      this.cancelBowDraw();
     }
 
     const firePressed = this.input.consumeFirePress();
@@ -570,6 +664,20 @@ export class Engine {
 
   private processCarcassAtTable(): void {
     if (this.minigame) return;
+
+    const carried = this.takeCarriedCarcassForProcessing();
+    if (carried) {
+      const mapping = {
+        rabbit: { id: 'carcass_rabbit', meat: 1, pelt: 'pelt_rabbit', label: 'Carcaça de coelho' },
+        hare: { id: 'carcass_hare', meat: 1, pelt: 'pelt_hare', label: 'Carcaça de lebre' },
+        deer: { id: 'carcass_deer', meat: 3, pelt: 'pelt_deer', label: 'Carcaça de cervo', trophy: 'Galhada de cervo' },
+        moose: { id: 'carcass_moose', meat: 5, pelt: 'pelt_moose', label: 'Carcaça de alce', trophy: 'Chifres de alce' },
+      } as const;
+      const info = mapping[carried.def.species];
+      this.startProcessingMinigame(info, carried);
+      return;
+    }
+
     const carcassOrder: Array<{
       id: 'carcass_moose' | 'carcass_deer' | 'carcass_hare' | 'carcass_rabbit';
       meat: number;
@@ -597,16 +705,19 @@ export class Engine {
     pelt: 'pelt_moose' | 'pelt_deer' | 'pelt_hare' | 'pelt_rabbit';
     label: string;
     trophy?: string;
-  }): void {
+  }, animal?: Animal | null): void {
     this.inventory.remove(c.id, 1);
     this.input.setCaptureBlocked(true);
+    this.weapons.cancelReload();
+    this.cancelBowDraw();
+    const shotPenalty = animal ? Math.min(2, animal.peltPenalty) : 0;
     this.minigame = {
       carcassId: c.id,
       label: c.label,
       meat: c.meat,
       pelt: c.pelt,
       trophy: c.trophy ?? null,
-      quality: 3,
+      quality: Math.max(1, 3 - shotPenalty),
       stageIndex: 0,
       message: 'Segure o clique e siga a linha de incisão.',
       pointerX: 0.3,
@@ -1170,14 +1281,31 @@ export class Engine {
     this.bowView.position.x = 0.22 + Math.sin(t * 1.8) * sway;
     this.bowView.position.y = -0.24 + Math.sin(t * 2.4) * bob;
 
-    // Draw animation
+    // Draw / nock animation
     const pull = this.bowTension; // 0..1
     const pullZ = pull * 0.26; // string/arrow pulled back toward camera
-    this.bowArrowView.position.set(-0.06 - pull * 0.06, 0, -0.08 + pullZ);
-    this.bowArrowView.visible = this.bowArrowHideTimer <= 0;
+    const nockProgress =
+      this.weapons.reload && this.weapons.reload.weapon === 'bow' ? this.weapons.reload.progress : 0;
+    const nockEase = Math.sin(Math.PI * nockProgress);
+    const nockOffset = 1 - nockProgress;
+    const ammoId = this.weapons.loadedAmmo.bow ?? this.weapons.reload?.target ?? null;
+    if (ammoId) {
+      (this.bowArrowView.material as THREE.MeshLambertMaterial).color.setHex(AMMO_DEFS[ammoId].color);
+    }
 
-    // Draw hand follows the string
-    this.bowDrawHand.position.set(-0.1 - pull * 0.08, -0.02, 0.1 + pullZ);
+    this.bowArrowView.position.set(
+      -0.06 - pull * 0.06 + nockOffset * 0.3,
+      -nockEase * 0.2,
+      -0.08 + pullZ + nockOffset * 0.08,
+    );
+    this.bowArrowView.visible = this.weapons.hasLoadedAmmo() && this.bowArrowHideTimer <= 0;
+
+    // Draw hand follows the string (and reaches for the quiver while nocking)
+    this.bowDrawHand.position.set(
+      -0.1 - pull * 0.08 + nockOffset * 0.34,
+      -0.02 - nockEase * 0.24,
+      0.1 + pullZ + nockOffset * 0.14,
+    );
     this.bowDrawHand.rotation.y = -0.1 - pull * 0.05;
 
     // String bends with pull
@@ -1186,14 +1314,14 @@ export class Engine {
     // top point
     pos.setXYZ(0, -0.12, 0.47, 0);
     // middle point (pulled back with arrow/hand)
-    pos.setXYZ(1, -0.12 - pull * 0.16, 0, pullZ);
+    pos.setXYZ(1, -0.12 - pull * 0.16, 0, pullZ + nockOffset * 0.05);
     // bottom point
     pos.setXYZ(2, -0.12, -0.47, 0);
     pos.needsUpdate = true;
 
-    // Slight tilt when drawing (subtle)
-    this.bowView.rotation.z = 0.02 + pull * 0.015;
-    this.bowView.rotation.x = 0.02 - pull * 0.01;
+    // Slight tilt when drawing/nocking (subtle)
+    this.bowView.rotation.z = 0.02 + pull * 0.015 + nockEase * 0.06;
+    this.bowView.rotation.x = 0.02 - pull * 0.01 - nockEase * 0.04;
 
     // Tremor visual (very light)
     if (this.bowTremor > 0) {
@@ -1202,12 +1330,120 @@ export class Engine {
     }
   }
 
+  private createRifleView(): void {
+    this.rifleView = new THREE.Group();
+    this.rifleView.name = 'rifleView';
+    this.rifleView.position.set(0.24, -0.24, -0.78);
+    this.rifleView.rotation.set(0.01, -0.08, -0.04);
+    this.rifleView.scale.setScalar(0.95);
+
+    const metal = new THREE.MeshLambertMaterial({ color: 0x34383a, flatShading: true });
+    const wood = new THREE.MeshLambertMaterial({ color: 0x6d4a2e, flatShading: true });
+    const skin = new THREE.MeshLambertMaterial({ color: 0xc9a07a, flatShading: true });
+    const sleeve = new THREE.MeshLambertMaterial({ color: 0x5a5a4a, flatShading: true });
+
+    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.11, 0.34), metal);
+    receiver.position.set(0, 0, 0);
+    this.rifleView.add(receiver);
+
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.66, 8), metal);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(0, 0.015, -0.46);
+    this.rifleView.add(barrel);
+
+    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.32), wood);
+    stock.position.set(0, -0.01, 0.3);
+    stock.rotation.x = -0.08;
+    this.rifleView.add(stock);
+
+    const grip = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.14, 0.09), wood);
+    grip.position.set(0, -0.12, 0.12);
+    grip.rotation.x = -0.25;
+    this.rifleView.add(grip);
+
+    this.rifleMagazineView = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.16, 0.09), metal);
+    this.rifleMagazineView.position.set(0, -0.13, -0.02);
+    this.rifleView.add(this.rifleMagazineView);
+
+    const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.26, 8), metal);
+    scope.rotation.x = Math.PI / 2;
+    scope.position.set(0, 0.11, -0.08);
+    this.rifleView.add(scope);
+
+    // Hands
+    const rearHand = new THREE.Group();
+    const rearSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.28), sleeve);
+    rearSleeve.position.set(0, -0.04, 0.18);
+    rearHand.add(rearSleeve);
+    const rearSkin = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.07, 0.1), skin);
+    rearSkin.position.set(0, -0.1, 0.03);
+    rearHand.add(rearSkin);
+    this.rifleView.add(rearHand);
+
+    const frontHand = new THREE.Group();
+    const frontSleeve = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.3), sleeve);
+    frontSleeve.position.set(0, -0.02, 0.16);
+    frontHand.add(frontSleeve);
+    const frontSkin = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.07, 0.1), skin);
+    frontSkin.position.set(0, 0, -0.02);
+    frontHand.add(frontSkin);
+    frontHand.position.set(0, -0.12, -0.38);
+    this.rifleView.add(frontHand);
+
+    this.rifleFlashView = new THREE.Mesh(
+      new THREE.ConeGeometry(0.08, 0.24, 6),
+      new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.9 }),
+    );
+    this.rifleFlashView.rotation.x = -Math.PI / 2;
+    this.rifleFlashView.position.set(0, 0.015, -0.86);
+    this.rifleFlashView.visible = false;
+    this.rifleView.add(this.rifleFlashView);
+
+    this.camera.add(this.rifleView);
+    this.rifleView.visible = false;
+  }
+
+  private updateRifleView(dt: number): void {
+    if (!this.rifleView) return;
+    const isRifle = this.weapons.def.id === 'rifle';
+    this.rifleView.visible = isRifle;
+    if (!isRifle) return;
+
+    const t = performance.now() * 0.001;
+    const moving = this.player.noiseRadius > 1.6;
+    const sway = moving ? 0.007 : 0.0025;
+    const bob = moving ? 0.01 : 0.003;
+    this.rifleView.position.x = 0.24 + Math.sin(t * 1.7) * sway;
+    this.rifleView.position.y = -0.24 + Math.sin(t * 2.3) * bob;
+    this.rifleView.position.z = -0.78 + this.rifleRecoil * 0.09;
+    this.rifleView.rotation.set(0.01 - this.rifleRecoil * 0.16, -0.08, -0.04);
+
+    // Magazine drops/inserts during reload.
+    const reloading = this.weapons.reload && this.weapons.reload.weapon === 'rifle';
+    const reloadEase = reloading ? Math.sin(Math.PI * this.weapons.reloadProgress) : 0;
+    this.rifleMagazineView.position.y = -0.13 - reloadEase * 0.3;
+    this.rifleMagazineView.rotation.z = reloadEase * 0.5;
+    this.rifleView.rotation.x += reloadEase * 0.5;
+    this.rifleView.rotation.z -= reloadEase * 0.16;
+    this.rifleView.position.y -= reloadEase * 0.16;
+
+    this.rifleRecoil = Math.max(0, this.rifleRecoil - dt * 6);
+    this.rifleFlashTimer = Math.max(0, this.rifleFlashTimer - dt);
+    this.rifleFlashView.visible = this.rifleFlashTimer > 0;
+  }
+
   // ---------- Shooting / Bow ----------
 
   private startBowDraw(): void {
     if (!this.input.state.pointerLocked) return;
+    if (this.weapons.isReloading) return;
     if (!this.weapons.canUse()) {
       this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
+      return;
+    }
+    if (!this.weapons.hasLoadedAmmo()) {
+      const error = this.weapons.beginReload();
+      this.showPickupLog(error ?? 'Nockando flecha. Solte e segure novamente para puxar.');
       return;
     }
     this.bowDrawing = true;
@@ -1278,15 +1514,22 @@ export class Engine {
       this.showPickupLog('Seu braço cansou e o disparo saiu fraco.');
     }
 
+    const ammo = this.weapons.consumeShot();
+    if (!ammo) {
+      this.showPickupLog('Sem flecha nockada. Pressione R para nockar.');
+      return;
+    }
+
     const def = this.weapons.def;
     this.weapons.applyShotWear();
 
-    // Scale by tension
+    // Scale by tension and ammo type
     const power = THREE.MathUtils.lerp(0.25, 1.0, tension);
-    const damage = Math.max(8, Math.round(def.damage * power));
-    const speed = def.projectileSpeed * THREE.MathUtils.lerp(0.35, 1.0, tension);
+    const damage = Math.max(8, Math.round(def.damage * ammo.damageMul * power));
+    const speed = def.projectileSpeed * ammo.speedMul * THREE.MathUtils.lerp(0.35, 1.0, tension);
     const gravity = def.gravity * THREE.MathUtils.lerp(1.25, 0.85, tension);
-    this.fireArrow(damage, speed, gravity);
+    this.emitShotNoise(def.noiseRadius * ammo.noiseMul);
+    this.fireArrow(damage, speed, gravity, tension, ammo);
     this.bowArrowHideTimer = 0.35;
   }
 
@@ -1297,18 +1540,53 @@ export class Engine {
     this.bowTremor = 0;
   }
 
+  private beginReload(): void {
+    const error = this.weapons.beginReload();
+    if (error) this.showPickupLog(error);
+  }
+
+  private emitShotNoise(radius: number): void {
+    this.shotNoiseRadius = Math.max(this.shotNoiseRadius, radius);
+    this.shotNoiseTimer = Math.max(this.shotNoiseTimer, 0.35);
+  }
+
+  private applyShotNoise(dt: number): void {
+    if (this.shotNoiseTimer <= 0) return;
+    this.shotNoiseTimer -= dt;
+    this.player.noiseRadius = Math.max(this.player.noiseRadius, this.shotNoiseRadius);
+    if (this.shotNoiseTimer <= 0) this.shotNoiseRadius = 0;
+  }
+
+  private getAimStatus(): string | undefined {
+    if (this.bowDrawing && this.bowTension >= 1) return 'TENSÃO CHEIA';
+    if (this.weapons.isReloading) return undefined;
+    if (!this.weapons.hasLoadedAmmo()) return this.weapons.def.id === 'bow' ? 'SEM FLECHA' : 'VAZIO';
+    return undefined;
+  }
+
   private tryShootRifle(): void {
     if (!this.input.state.pointerLocked) return;
+    if (this.weapons.isReloading) return;
     if (!this.weapons.canUse()) {
       this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
       return;
     }
+    const ammo = this.weapons.consumeShot();
+    if (!ammo) {
+      const error = this.weapons.beginReload();
+      this.showPickupLog(error ?? 'Rifle vazio. Recarregando...');
+      return;
+    }
+
     const def = this.weapons.def;
     this.weapons.applyShotWear();
-    this.fireHitscan(def.damage);
+    this.rifleRecoil = 1;
+    this.rifleFlashTimer = 0.07;
+    this.emitShotNoise(def.noiseRadius * ammo.noiseMul);
+    this.fireHitscan(def.damage * ammo.damageMul, ammo);
   }
 
-  private fireHitscan(damage: number): void {
+  private fireHitscan(damage: number, ammo: AmmoDef): void {
     const origin = new THREE.Vector3();
     const dir = new THREE.Vector3();
     this.camera.getWorldPosition(origin);
@@ -1325,17 +1603,31 @@ export class Engine {
       const hit = hits[0];
       const animal = this.findAnimalByObject(hit.object);
       if (animal && !animal.isDead) {
-        animal.takeDamage(damage);
-        this.showPickupLog(animal.isDead ? `Abateu: ${animal.def.name}.` : `Acertou ${animal.def.name} (${animal.health} HP).`);
+        const zone = this.getAnimalHitZone(hit.object);
+        const finalDamage = this.computeAnimalDamage(damage, zone, 1);
+        this.registerAnimalHit(animal, zone, ammo.peltPenalty);
+        animal.takeDamage(finalDamage, this.player.position.clone());
+        const zoneLabel = this.getZoneLabel(zone);
+        if (animal.isDead) {
+          this.spawnOdorSource(animal.position.clone(), 'blood', 18, 90);
+          this.showPickupLog(`Abateu: ${animal.def.name} (tiro no(a) ${zoneLabel}).`);
+        } else {
+          this.spawnOdorSource(animal.position.clone(), 'blood', 10, 25);
+          this.showPickupLog(`Acertou ${animal.def.name} no(a) ${zoneLabel} (-${finalDamage} HP, ${animal.health} restante).`);
+        }
       }
     } else {
       // small miss feedback is optional
     }
-
-    // muzzle flash hint (tiny ephemeral line/point not necessary) - keep simple
   }
 
-  private fireArrow(damage: number, speed: number, gravity: number): void {
+  private fireArrow(
+    damage: number,
+    speed: number,
+    gravity: number,
+    drawPower: number,
+    ammo: AmmoDef,
+  ): void {
     const origin = new THREE.Vector3();
     const dir = new THREE.Vector3();
     this.camera.getWorldPosition(origin);
@@ -1343,7 +1635,7 @@ export class Engine {
     origin.addScaledVector(dir, 0.6);
 
     const geo = new THREE.BoxGeometry(0.03, 0.03, 0.6);
-    const mat = new THREE.MeshLambertMaterial({ color: 0x7a5a35, flatShading: true });
+    const mat = new THREE.MeshLambertMaterial({ color: ammo.color, flatShading: true });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.copy(origin);
 
@@ -1356,6 +1648,8 @@ export class Engine {
       gravity,
       life: 6,
       damage,
+      drawPower,
+      peltPenalty: ammo.peltPenalty,
     });
   }
 
@@ -1382,21 +1676,63 @@ export class Engine {
         continue;
       }
 
-      // Collision with animals (simple distance check)
+      // Collision with animals (raycast along projectile step for accurate hitboxes)
       let hitAnimal: Animal | null = null;
-      for (const a of this.animals) {
-        if (a.isDead) continue;
-        const target = a.position.clone();
-        target.y += 0.5 * a.def.scale;
-        if (target.distanceTo(nextPos) < 0.6 * a.def.scale + 0.2) {
-          hitAnimal = a;
-          break;
+      let hitZone: 'head' | 'neck' | 'body' | 'limb' = 'body';
+      const moveDir = delta.clone();
+      const moveLen = moveDir.length();
+      if (moveLen > 0.00001) {
+        moveDir.multiplyScalar(1 / moveLen);
+        const ray = new THREE.Raycaster(p.mesh.position.clone(), moveDir, 0, moveLen + 0.15);
+        const targets: THREE.Object3D[] = [];
+        for (const a of this.animals) {
+          if (!a.isDead) targets.push(a.group);
+        }
+        const hits = ray.intersectObjects(targets, true);
+        if (hits.length > 0) {
+          const hit = hits[0];
+          const animal = this.findAnimalByObject(hit.object);
+          if (animal && !animal.isDead) {
+            hitAnimal = animal;
+            hitZone = this.getAnimalHitZone(hit.object);
+          }
+        }
+      }
+
+      // Fallback proximity check (helps if mesh bounds are thin/small)
+      if (!hitAnimal) {
+        for (const a of this.animals) {
+          if (a.isDead) continue;
+          const center = a.position.clone();
+          center.y += 0.55 * a.def.scale;
+          const d = center.distanceTo(nextPos);
+          if (d < 0.75 * a.def.scale + 0.15) {
+            hitAnimal = a;
+            // Approximate zone by hit height if we only got proximity hit
+            const localY = nextPos.y - a.position.y;
+            const h = Math.max(0.3, a.def.scale * 1.6);
+            const rel = localY / h;
+            if (rel > 0.78) hitZone = 'head';
+            else if (rel > 0.62) hitZone = 'neck';
+            else if (rel > 0.25) hitZone = 'body';
+            else hitZone = 'limb';
+            break;
+          }
         }
       }
 
       if (hitAnimal) {
-        hitAnimal.takeDamage(p.damage);
-        this.showPickupLog(hitAnimal.isDead ? `Abateu: ${hitAnimal.def.name}.` : `Flecha acertou ${hitAnimal.def.name} (${hitAnimal.health} HP).`);
+        const finalDamage = this.computeAnimalDamage(p.damage, hitZone, p.drawPower);
+        this.registerAnimalHit(hitAnimal, hitZone, p.peltPenalty);
+        hitAnimal.takeDamage(finalDamage, this.player.position.clone());
+        const zoneLabel = this.getZoneLabel(hitZone);
+        if (hitAnimal.isDead) {
+          this.spawnOdorSource(hitAnimal.position.clone(), 'blood', 18, 90);
+          this.showPickupLog(`Abateu: ${hitAnimal.def.name} (flecha no(a) ${zoneLabel}).`);
+        } else {
+          this.spawnOdorSource(hitAnimal.position.clone(), 'blood', 10, 25);
+          this.showPickupLog(`Flecha acertou ${hitAnimal.def.name} no(a) ${zoneLabel} (-${finalDamage} HP, ${hitAnimal.health} restante).`);
+        }
         this.scene.remove(p.mesh);
         this.projectiles.splice(i, 1);
         continue;
@@ -1421,6 +1757,53 @@ export class Engine {
       cur = cur.parent;
     }
     return null;
+  }
+
+  private getAnimalHitZone(obj: THREE.Object3D): 'head' | 'neck' | 'body' | 'limb' {
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      if (cur.name === 'head') return 'head';
+      if (cur.name === 'neck') return 'neck';
+      if (cur.name === 'body') return 'body';
+      cur = cur.parent;
+    }
+    return 'limb';
+  }
+
+  private getZoneLabel(zone: 'head' | 'neck' | 'body' | 'limb'): string {
+    switch (zone) {
+      case 'head': return 'cabeça';
+      case 'neck': return 'pescoço';
+      case 'body': return 'corpo';
+      default: return 'membro';
+    }
+  }
+
+  /** Track hide damage from ammo, wrong zone and extra hits for the skinning minigame. */
+  private registerAnimalHit(
+    animal: Animal,
+    zone: 'head' | 'neck' | 'body' | 'limb',
+    ammoPeltPenalty: number,
+  ): void {
+    const vital = zone === 'head' || zone === 'neck';
+    const zonePenalty = vital ? 0 : 1;
+    const repeatPenalty = animal.hitCount > 0 ? 1 : 0;
+    animal.peltPenalty = Math.max(animal.peltPenalty, ammoPeltPenalty + zonePenalty + repeatPenalty);
+    animal.hitCount += 1;
+  }
+
+  private computeAnimalDamage(baseDamage: number, zone: 'head' | 'neck' | 'body' | 'limb', drawPower = 1): number {
+    let mult = 1;
+    if (zone === 'head') mult = 3.2;
+    else if (zone === 'neck') mult = 2.6;
+    else if (zone === 'body') mult = 1.15;
+    else mult = 0.65;
+
+    // Fully/strongly drawn bow shots to head/neck are lethal.
+    const chargedHeadNeckKill = drawPower >= 0.85 && (zone === 'head' || zone === 'neck');
+    const dmg = Math.round(baseDamage * mult);
+    if (chargedHeadNeckKill) return Math.max(dmg, 999);
+    return Math.max(1, dmg);
   }
 
   // ---------- Animals / harvest ----------
@@ -1453,8 +1836,115 @@ export class Engine {
     }
   }
 
+  private spawnOdorSource(pos: THREE.Vector3, type: 'blood' | 'bait', radius: number, duration: number): void {
+    this.odorSources.push({ pos: pos.clone(), radius, timeLeft: duration, type });
+  }
+
+  private dropBait(): void {
+    if (!this.input.state.pointerLocked) return;
+    if (!this.inventory.has('entrails', 1)) {
+      this.showPickupLog('Sem entranhas para usar como isca. Processe um animal primeiro.');
+      return;
+    }
+
+    this.inventory.remove('entrails', 1);
+    const pos = this.player.position.clone();
+    pos.y = this.getTerrainHeight(pos.x, pos.z) + 0.08;
+
+    const group = new THREE.Group();
+    const mat = new THREE.MeshLambertMaterial({ color: 0x8a3f3f, flatShading: true });
+    const blob = new THREE.Mesh(new THREE.SphereGeometry(0.16, 6, 5), mat);
+    blob.scale.set(1.3, 0.5, 1);
+    group.add(blob);
+    const dark = new THREE.Mesh(new THREE.SphereGeometry(0.06, 5, 4), new THREE.MeshLambertMaterial({ color: 0x3a1a1a }));
+    dark.position.set(0.1, 0.06, 0.02);
+    group.add(dark);
+    group.position.copy(pos);
+    this.scene.add(group);
+
+    this.baitPickups.push({ mesh: group, pos: pos.clone(), timeLeft: 120 });
+    this.spawnOdorSource(pos, 'bait', 28, 120);
+    this.showPickupLog('Isca de entranhas colocada no chão. Animais podem investigar.');
+  }
+
+  private consumeBaitAt(index: number): void {
+    const bait = this.baitPickups[index];
+    if (!bait) return;
+    this.scene.remove(bait.mesh);
+    this.baitPickups.splice(index, 1);
+    // remove matching odor source
+    const src = this.odorSources.find((o) => o.type === 'bait' && o.pos.distanceTo(bait.pos) < 0.6);
+    if (src) this.odorSources.splice(this.odorSources.indexOf(src), 1);
+  }
+
+  private updateOdorSources(dt: number): void {
+    for (let i = this.odorSources.length - 1; i >= 0; i--) {
+      this.odorSources[i].timeLeft -= dt;
+      if (this.odorSources[i].timeLeft <= 0) this.odorSources.splice(i, 1);
+    }
+    for (let i = this.baitPickups.length - 1; i >= 0; i--) {
+      const bait = this.baitPickups[i];
+      bait.timeLeft -= dt;
+      bait.mesh.rotation.y += dt * 0.25;
+      if (bait.timeLeft <= 0) this.consumeBaitAt(i);
+    }
+  }
+
   private updateAnimals(dt: number): void {
-    for (const a of this.animals) a.update(dt);
+    const moving = this.input.state.forward || this.input.state.backward || this.input.state.left || this.input.state.right;
+    const crouched = this.input.state.crouch;
+    const running = moving && this.input.state.run && !crouched;
+    const playerVelocity = !moving ? 0 : (running ? 5 : (crouched ? 1.2 : 2.2));
+
+    for (const a of this.animals) {
+      a.update(dt, {
+        playerPos: this.player.position,
+        playerVelocity,
+        playerCrouched: crouched,
+        windDir: this.wind.getDirectionXZ(),
+        windStrength: this.wind.strength,
+        canSmellPlayer: (animalPos: THREE.Vector3) => {
+          const res = this.wind.canSmellPlayer(this.player.position, animalPos, {
+            baseRange: 42,
+            halfAngleDeg: 28,
+          });
+          // Crouching/prone-like slow movement reduces scent footprint slightly
+          const stealthMul = crouched ? 0.75 : (running ? 1.25 : 1.0);
+          return { detected: res.detected && (stealthMul > 0), distance: res.distance / stealthMul };
+        },
+        canHearPlayer: (animalPos: THREE.Vector3) => {
+          if (this.player.noiseRadius <= 0) return { detected: false, distance: Infinity };
+          const dist = this.player.position.distanceTo(animalPos);
+          return { detected: dist <= this.player.noiseRadius, distance: dist };
+        },
+        canSeePlayer: (animalPos: THREE.Vector3) => {
+          // Simple sight cone: animal looks along +Z in local space; wide FOV, limited range.
+          const toPlayer = this.player.position.clone().sub(animalPos);
+          toPlayer.y = 0;
+          const dist = toPlayer.length();
+          const maxRange = 22 + this.wind.strength * -4; // strong wind slightly reduces sight
+          if (dist > maxRange || dist < 0.001) return false;
+          toPlayer.normalize();
+          const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(a.group.quaternion);
+          forward.y = 0;
+          forward.normalize();
+          const dot = THREE.MathUtils.clamp(forward.dot(toPlayer), -1, 1);
+          const halfFov = THREE.MathUtils.degToRad(70);
+          if (dot < Math.cos(halfFov)) return false;
+          // Crouching in tall grass/bushes is harder to spot (prototype: simple reduction)
+          if (crouched && dist > 8) return false;
+          return true;
+        },
+        canSmellBait: (animalPos: THREE.Vector3, baitPos: THREE.Vector3) => {
+          return this.wind.canSmellSource(baitPos, animalPos, 28);
+        },
+        nearbyBaits: this.baitPickups.map((b, index) => ({ pos: b.pos, index })),
+        nearbyBlood: this.odorSources
+          .filter((o) => o.type === 'blood' && o.timeLeft > 0)
+          .map((o) => ({ pos: o.pos })),
+        onBaitEaten: (index: number) => this.consumeBaitAt(index),
+      });
+    }
   }
 
   private getNearbyDeadAnimal(): Animal | null {
@@ -1470,6 +1960,121 @@ export class Engine {
       }
     }
     return best;
+  }
+
+  private pickUpDeadAnimal(animal: Animal): void {
+    if (animal.harvested || !animal.isDead) return;
+    const isSmall = animal.def.species === 'rabbit' || animal.def.species === 'hare';
+
+    if (isSmall && !this.shoulderedAnimal) {
+      if (this.beltAnimals.length >= 3) {
+        this.showPickupLog('Cinto cheio (3 animais pequenos). Solte um com G ou processe no acampamento.');
+        return;
+      }
+      animal.harvested = true;
+      this.beltAnimals.push(animal);
+      this.scene.remove(animal.group);
+      this.createCarryVisual(animal, this.beltAnimals.length - 1);
+      this.updateCarryStats();
+      this.showPickupLog(`${animal.def.name} pendurado no cinto (${this.beltAnimals.length}/3). [G] soltar.`);
+      return;
+    }
+
+    if (this.shoulderedAnimal || this.beltAnimals.length > 0) {
+      this.showPickupLog('Braços ocupados. Solte o animal atual com G antes de pegar outro.');
+      return;
+    }
+
+    animal.harvested = true;
+    this.shoulderedAnimal = animal;
+    this.scene.remove(animal.group);
+    this.createCarryVisual(animal, 0);
+    this.updateCarryStats();
+    this.showPickupLog(`Carregando ${animal.def.name.toLowerCase()} nos ombros. Movimento lento; [G] soltar.`);
+  }
+
+  private createCarryVisual(animal: Animal, slot: number): void {
+    const group = new THREE.Group();
+    const scale = animal.def.scale;
+    const large = animal.def.species === 'deer' || animal.def.species === 'moose';
+    const mat = new THREE.MeshLambertMaterial({ color: animal.def.bodyColor, flatShading: true });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.62 * scale, 0.42 * scale, 1.0 * scale), mat);
+    group.add(body);
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.24 * scale, 0.24 * scale, 0.32 * scale), mat);
+    head.position.set(0, 0.12 * scale, 0.62 * scale);
+    group.add(head);
+
+    if (large) {
+      group.scale.setScalar(0.55);
+      group.position.set(0.0, -0.42, -0.75);
+      group.rotation.set(0.15, 0.1, 0.2);
+    } else {
+      group.scale.setScalar(0.42);
+      group.position.set(-0.36 + (slot % 3) * 0.12, -0.55 - Math.floor(slot / 3) * 0.22, -0.55);
+      group.rotation.set(0.2, 0.3 + slot * 0.2, 0.1);
+    }
+    this.player.pitch.add(group);
+    this.carryVisuals.push(group);
+  }
+
+  private updateCarryStats(): void {
+    if (this.shoulderedAnimal) {
+      this.player.carrySpeedMultiplier = this.shoulderedAnimal.def.species === 'moose' ? 0.55 : 0.65;
+      this.player.carryBlocksRun = true;
+      return;
+    }
+    if (this.beltAnimals.length > 0) {
+      this.player.carrySpeedMultiplier = Math.max(0.82, 1 - this.beltAnimals.length * 0.05);
+      this.player.carryBlocksRun = false;
+      return;
+    }
+    this.player.carrySpeedMultiplier = 1;
+    this.player.carryBlocksRun = false;
+  }
+
+  private dropCarriedAnimal(): void {
+    let animal: Animal | null = null;
+    if (this.shoulderedAnimal) {
+      animal = this.shoulderedAnimal;
+      this.shoulderedAnimal = null;
+    } else if (this.beltAnimals.length > 0) {
+      animal = this.beltAnimals.pop() ?? null;
+    }
+    if (!animal) {
+      this.showPickupLog('Você não está carregando nada.');
+      return;
+    }
+
+    // remove one visual
+    const visual = this.carryVisuals.pop();
+    if (visual) this.player.pitch.remove(visual);
+
+    const pos = this.player.position.clone().addScaledVector(this.player.forward, 1.6);
+    pos.y = this.getTerrainHeight(pos.x, pos.z);
+    animal.group.position.copy(pos);
+    animal.harvested = false;
+    this.scene.add(animal.group);
+    this.updateCarryStats();
+    this.showPickupLog(`${animal.def.name} solto no chão. [E] pegar novamente.`);
+  }
+
+  private takeCarriedCarcassForProcessing(): Animal | null {
+    if (this.shoulderedAnimal) {
+      const animal = this.shoulderedAnimal;
+      this.shoulderedAnimal = null;
+      const visual = this.carryVisuals.pop();
+      if (visual) this.player.pitch.remove(visual);
+      this.updateCarryStats();
+      return animal;
+    }
+    if (this.beltAnimals.length > 0) {
+      const animal = this.beltAnimals.pop() ?? null;
+      const visual = this.carryVisuals.pop();
+      if (visual) this.player.pitch.remove(visual);
+      this.updateCarryStats();
+      return animal;
+    }
+    return null;
   }
 
   private harvestAnimal(animal: Animal): void {

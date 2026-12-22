@@ -1,7 +1,24 @@
-import * as THREE from 'three';
+﻿import * as THREE from 'three';
+import { createAnimal, animateAnimal, type AnimalRig, type AnimalId } from './animalModels';
 
 export type AnimalSpecies = 'rabbit' | 'hare' | 'deer' | 'moose';
-export type AnimalState = 'IDLE' | 'WANDER' | 'DEAD';
+export type AnimalState = 'IDLE' | 'WANDER' | 'ALERT' | 'FLEEING' | 'INVESTIGATING' | 'DEAD';
+
+export interface AnimalSenseContext {
+  playerPos: THREE.Vector3;
+  playerVelocity: number;
+  playerCrouched: boolean;
+  windDir: THREE.Vector2; // direction wind blows TO
+  windStrength: number;
+  canSmellPlayer: (animalPos: THREE.Vector3) => { detected: boolean; distance: number };
+  canHearPlayer?: (animalPos: THREE.Vector3) => { detected: boolean; distance: number };
+  canSeePlayer?: (animalPos: THREE.Vector3) => boolean;
+  canSmellBait?: (animalPos: THREE.Vector3, baitPos: THREE.Vector3) => boolean;
+  nearbyBaits?: Array<{ pos: THREE.Vector3; index: number }>;
+  nearbyBlood?: Array<{ pos: THREE.Vector3 }>;
+  onBaitEaten?: (index: number) => void;
+  smellMultiplier?: number;
+}
 
 export interface AnimalDef {
   species: AnimalSpecies;
@@ -74,14 +91,25 @@ export class Animal {
   readonly def: AnimalDef;
   readonly group: THREE.Group;
   readonly meshRoot: THREE.Group;
+  readonly rig: AnimalRig;
   state: AnimalState = 'IDLE';
   health: number;
   harvested = false;
+  /** Hide degradation accumulated from hits (used by the skinning minigame). */
+  peltPenalty = 0;
+  /** How many times this animal was hit before dying/capture. */
+  hitCount = 0;
 
   private wanderTarget: THREE.Vector3 | null = null;
   private idleTimer = 1 + Math.random() * 3;
   private wanderTimer = 0;
   private readonly worldRadius: number;
+  private animTime = Math.random() * 10;
+  private alertTimer = 0;
+  private fleeTimer = 0;
+  private investigateTimer = 0;
+  private baitTargetIndex = -1;
+  private readonly smellSensitivity: number;
 
   constructor(
     species: AnimalSpecies,
@@ -92,13 +120,26 @@ export class Animal {
     this.def = ANIMAL_DEFS[species];
     this.health = this.def.health;
     this.worldRadius = worldRadius;
+    this.smellSensitivity =
+      species === 'deer' ? 1.4 :
+      species === 'moose' ? 1.2 :
+      species === 'hare' ? 0.9 :
+      0.85;
 
     this.group = new THREE.Group();
     this.group.position.copy(position);
     this.group.userData['animalId'] = this.id;
 
-    this.meshRoot = this.buildMesh(this.def);
+    this.rig = createAnimal(species as AnimalId, { seed: this.id * 17 + 3, flatShading: true });
+    this.meshRoot = this.rig.root;
+    // Keep gameplay scale consistent with previous tuning
+    this.meshRoot.scale.multiplyScalar(this.def.scale);
     this.group.add(this.meshRoot);
+
+    // Tag meshes for picking/debug
+    this.meshRoot.traverse((o) => {
+      o.userData['animalId'] = this.id;
+    });
 
     // Random initial facing
     this.group.rotation.y = Math.random() * Math.PI * 2;
@@ -113,12 +154,20 @@ export class Animal {
   }
 
   /** Simple hit for prototype shooting. */
-  takeDamage(amount: number): void {
+  takeDamage(amount: number, threatPos?: THREE.Vector3): void {
     if (this.isDead) return;
     this.health -= amount;
     if (this.health <= 0) {
       this.health = 0;
       this.die();
+      return;
+    }
+    // Wounded animal panics and runs away.
+    this.state = 'FLEEING';
+    this.fleeTimer = 6 + Math.random() * 4;
+    if (threatPos) {
+      this.wanderTarget = this.computeFleeTarget(threatPos);
+      this.wanderTimer = this.fleeTimer;
     }
   }
 
@@ -129,14 +178,205 @@ export class Animal {
     this.meshRoot.position.y = 0.18 * this.def.scale;
   }
 
-  update(dt: number): void {
-    if (this.isDead) return;
+  update(dt: number, sense?: AnimalSenseContext): void {
+    if (this.isDead) {
+      // keep corpse planted on terrain
+      this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+      return;
+    }
+
+    this.animTime += dt;
+
+    // --- Senses (smell) ---
+    // Highest priority: wounded/fleeing never stop to investigate bait.
+    if (this.state !== 'FLEEING' && sense && (this.state === 'IDLE' || this.state === 'WANDER' || this.state === 'ALERT')) {
+      const smell = sense.canSmellPlayer(this.group.position);
+      const hearing = sense.canHearPlayer ? sense.canHearPlayer(this.group.position) : { detected: false, distance: Infinity };
+      const sight = sense.canSeePlayer ? sense.canSeePlayer(this.group.position) : false;
+
+      if (smell.detected || hearing.detected || sight) {
+        const detectDist = Math.min(smell.distance, hearing.distance);
+        const distFactor = 1 - Math.min(1, detectDist / 60);
+        const sensitivity = this.smellSensitivity * (sense.smellMultiplier ?? 1);
+        let detectScore = distFactor * sensitivity;
+        if (hearing.detected) detectScore = Math.max(detectScore, 0.45);
+        if (sight) detectScore = Math.max(detectScore, 0.7);
+
+        if (detectScore > 0.18) {
+          if (this.state !== 'ALERT') {
+            this.state = 'ALERT';
+            this.alertTimer = 1.2 + Math.random() * 1.6;
+            this.wanderTarget = null;
+          }
+          // If player is close or keeps pushing, flee
+          const close = detectDist < 18;
+          const movingFast = sense.playerVelocity > 2.2 && !sense.playerCrouched;
+          if (close || movingFast || detectScore > 0.65) {
+            // escalate quickly when very obvious
+            this.alertTimer -= dt * (close ? 2.0 : 1.0);
+          }
+        }
+      }
+
+      // Baits: investigating only if not alerted and carnivore/opportunist species (prototype: all can investigate)
+      if (this.state === 'IDLE' || this.state === 'WANDER') {
+        const baits = sense.nearbyBaits ?? [];
+        let bestIndex = -1;
+        let bestDist = Infinity;
+        for (const b of baits) {
+          const d = this.group.position.distanceTo(b.pos);
+          if (d > 32 || d >= bestDist) continue;
+          if (sense.canSmellBait && !sense.canSmellBait(this.group.position, b.pos)) continue;
+          bestIndex = b.index;
+          bestDist = d;
+        }
+        if (bestIndex >= 0 && bestDist > 1.2) {
+          const bait = baits.find((b) => b.index === bestIndex);
+          if (bait) {
+            this.state = 'INVESTIGATING';
+            this.baitTargetIndex = bestIndex;
+            this.investigateTimer = 18 + Math.random() * 8;
+            this.wanderTarget = bait.pos.clone();
+          }
+        }
+      }
+
+      // Blood from wounded/dead animals: prey spook, predators are attracted.
+      if (this.state === 'IDLE' || this.state === 'WANDER') {
+        const blood = sense.nearbyBlood ?? [];
+        let closest: THREE.Vector3 | null = null;
+        let closestDist = Infinity;
+        for (const b of blood) {
+          const d = this.group.position.distanceTo(b.pos);
+          if (d > 16 || d >= closestDist) continue;
+          if (sense.canSmellBait && !sense.canSmellBait(this.group.position, b.pos)) continue;
+          closest = b.pos;
+          closestDist = d;
+        }
+        if (closest && closestDist > 1.2) {
+          const isPrey = this.def.species === 'rabbit' || this.def.species === 'hare' || this.def.species === 'deer' || this.def.species === 'moose';
+          if (isPrey) {
+            this.state = 'FLEEING';
+            this.fleeTimer = 4 + Math.random() * 3;
+            this.wanderTarget = this.computeFleeTarget(closest);
+            this.wanderTimer = this.fleeTimer;
+          } else {
+            this.state = 'INVESTIGATING';
+            this.baitTargetIndex = -1;
+            this.investigateTimer = 14 + Math.random() * 8;
+            this.wanderTarget = closest.clone();
+          }
+        }
+      }
+    }
+
+    if (this.state === 'ALERT') {
+      this.alertTimer -= dt;
+      // Face toward player direction while alert
+      if (sense) {
+        const toPlayer = sense.playerPos.clone().sub(this.group.position);
+        toPlayer.y = 0;
+        if (toPlayer.lengthSq() > 0.001) {
+          const yaw = Math.atan2(toPlayer.x, toPlayer.z);
+          this.group.rotation.y = this.lerpAngle(this.group.rotation.y, yaw, 1 - Math.exp(-4 * dt));
+        }
+      }
+      animateAnimal(this.rig, this.animTime, 0);
+      this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+
+      if (this.alertTimer <= 0) {
+        // If player still very close, flee; otherwise resume wandering
+        if (sense) {
+          const d = this.group.position.distanceTo(sense.playerPos);
+          if (d < 28) {
+            this.state = 'FLEEING';
+            this.fleeTimer = 5 + Math.random() * 4;
+            this.wanderTarget = this.computeFleeTarget(sense.playerPos);
+            this.wanderTimer = this.fleeTimer;
+            return;
+          }
+        }
+        this.state = 'IDLE';
+        this.idleTimer = 1.0 + Math.random() * 2.5;
+      }
+      return;
+    }
+
+    if (this.state === 'FLEEING') {
+      this.fleeTimer -= dt;
+      if (!this.wanderTarget || this.fleeTimer <= 0) {
+        this.state = 'IDLE';
+        this.idleTimer = 2 + Math.random() * 3;
+        this.wanderTarget = null;
+        animateAnimal(this.rig, this.animTime, 0);
+        this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+        return;
+      }
+      const toTarget = this.wanderTarget.clone().sub(this.group.position);
+      toTarget.y = 0;
+      const dist = toTarget.length();
+      if (dist < 0.4) {
+        // keep fleeing away while timer active
+        if (sense) this.wanderTarget = this.computeFleeTarget(sense.playerPos);
+        else this.wanderTarget = null;
+      } else {
+        toTarget.normalize();
+        const step = this.def.speed * 2.4 * dt; // flee faster
+        this.group.position.addScaledVector(toTarget, Math.min(step, dist));
+        const targetYaw = Math.atan2(toTarget.x, toTarget.z);
+        this.group.rotation.y = this.lerpAngle(this.group.rotation.y, targetYaw, 1 - Math.exp(-8 * dt));
+      }
+      this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+      animateAnimal(this.rig, this.animTime, 1.0);
+      return;
+    }
+
+    if (this.state === 'INVESTIGATING') {
+      this.investigateTimer -= dt;
+      if (!this.wanderTarget || this.investigateTimer <= 0) {
+        this.state = 'IDLE';
+        this.idleTimer = 1.5 + Math.random() * 3;
+        this.baitTargetIndex = -1;
+        this.wanderTarget = null;
+        animateAnimal(this.rig, this.animTime, 0);
+        this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+        return;
+      }
+
+      const toTarget = this.wanderTarget.clone().sub(this.group.position);
+      toTarget.y = 0;
+      const dist = toTarget.length();
+      if (dist < 0.8) {
+        // eat/consume bait and linger briefly
+        if (sense?.onBaitEaten && this.baitTargetIndex >= 0) {
+          sense.onBaitEaten(this.baitTargetIndex);
+        }
+        this.baitTargetIndex = -1;
+        this.state = 'IDLE';
+        this.idleTimer = 4 + Math.random() * 4;
+        this.wanderTarget = null;
+        animateAnimal(this.rig, this.animTime, 0);
+        this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+        return;
+      }
+      toTarget.normalize();
+      const step = this.def.speed * 1.35 * dt;
+      this.group.position.addScaledVector(toTarget, Math.min(step, dist));
+      const targetYaw = Math.atan2(toTarget.x, toTarget.z);
+      this.group.rotation.y = this.lerpAngle(this.group.rotation.y, targetYaw, 1 - Math.exp(-5 * dt));
+      this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+      animateAnimal(this.rig, this.animTime, 0.6);
+      return;
+    }
 
     if (this.state === 'IDLE') {
       this.idleTimer -= dt;
+      animateAnimal(this.rig, this.animTime, 0);
       if (this.idleTimer <= 0) {
         this.pickWanderTarget();
       }
+      // stick to ground
+      this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
       return;
     }
 
@@ -149,6 +389,8 @@ export class Animal {
         this.state = 'IDLE';
         this.idleTimer = 1.5 + Math.random() * 4;
         this.wanderTarget = null;
+        animateAnimal(this.rig, this.animTime, 0);
+        this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
         return;
       }
       toTarget.normalize();
@@ -161,7 +403,14 @@ export class Animal {
 
       // stick to ground
       this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
+      animateAnimal(this.rig, this.animTime, 0.55);
+      return;
     }
+
+    // Fallback
+    this.state = 'IDLE';
+    this.idleTimer = 1 + Math.random() * 2;
+    animateAnimal(this.rig, this.animTime, 0);
   }
 
   private pickWanderTarget(): void {
@@ -174,112 +423,24 @@ export class Animal {
     this.state = 'WANDER';
   }
 
+  private computeFleeTarget(threatPos: THREE.Vector3): THREE.Vector3 {
+    const away = this.group.position.clone().sub(threatPos);
+    away.y = 0;
+    if (away.lengthSq() < 0.0001) away.set(Math.random() - 0.5, 0, Math.random() - 0.5);
+    away.normalize();
+    // Add some randomness so it doesn't run in a perfectly straight line
+    const side = new THREE.Vector3(-away.z, 0, away.x).multiplyScalar((Math.random() - 0.5) * 0.6);
+    away.add(side).normalize();
+    const dist = 18 + Math.random() * 18;
+    const tx = THREE.MathUtils.clamp(this.group.position.x + away.x * dist, -this.worldRadius, this.worldRadius);
+    const tz = THREE.MathUtils.clamp(this.group.position.z + away.z * dist, -this.worldRadius, this.worldRadius);
+    return new THREE.Vector3(tx, this.getGroundHeight(tx, tz), tz);
+  }
+
   private lerpAngle(a: number, b: number, t: number): number {
     let diff = b - a;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
     return a + diff * t;
-  }
-
-  private buildMesh(def: AnimalDef): THREE.Group {
-    const root = new THREE.Group();
-    const bodyMat = new THREE.MeshLambertMaterial({ color: def.bodyColor, flatShading: true });
-    const bellyMat = new THREE.MeshLambertMaterial({ color: def.bellyColor, flatShading: true });
-    const darkMat = new THREE.MeshLambertMaterial({ color: 0x2f2a24, flatShading: true });
-
-    const s = def.scale;
-
-    // Body
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.7 * s, 0.55 * s, 1.2 * s), bodyMat);
-    body.position.set(0, 0.75 * s, 0);
-    body.name = 'torso';
-    root.add(body);
-
-    // Belly underside
-    const belly = new THREE.Mesh(new THREE.BoxGeometry(0.55 * s, 0.2 * s, 0.9 * s), bellyMat);
-    belly.position.set(0, 0.55 * s, 0);
-    root.add(belly);
-
-    // Head
-    const headSize = def.species === 'moose' ? 0.34 : def.species === 'deer' ? 0.28 : 0.22;
-    const head = new THREE.Mesh(new THREE.BoxGeometry(headSize * s * 1.1, headSize * s, headSize * s * 1.2), bodyMat);
-    const headY = def.species === 'rabbit' || def.species === 'hare' ? 0.78 * s : 1.05 * s;
-    const headZ = def.species === 'rabbit' || def.species === 'hare' ? 0.58 * s : 0.72 * s;
-    head.position.set(0, headY, headZ);
-    head.name = 'head';
-    root.add(head);
-
-    // Snout
-    const snout = new THREE.Mesh(new THREE.BoxGeometry(headSize * s * 0.7, headSize * s * 0.55, headSize * s * 0.7), bellyMat);
-    snout.position.set(0, headY - 0.05 * s, headZ + headSize * s * 0.55);
-    root.add(snout);
-
-    // Ears
-    if (def.species === 'rabbit' || def.species === 'hare') {
-      const earGeo = new THREE.BoxGeometry(0.08 * s, 0.32 * s, 0.1 * s);
-      const earL = new THREE.Mesh(earGeo, bodyMat);
-      earL.position.set(-0.07 * s, headY + 0.22 * s, headZ - 0.02 * s);
-      earL.rotation.z = 0.15;
-      root.add(earL);
-      const earR = earL.clone();
-      earR.position.x = 0.07 * s;
-      earR.rotation.z = -0.15;
-      root.add(earR);
-    } else {
-      // small ears for deer/moose
-      const earGeo = new THREE.BoxGeometry(0.1 * s, 0.12 * s, 0.05 * s);
-      const earL = new THREE.Mesh(earGeo, bodyMat);
-      earL.position.set(-0.14 * s, headY + 0.16 * s, headZ - 0.02 * s);
-      earL.rotation.z = 0.5;
-      root.add(earL);
-      const earR = earL.clone();
-      earR.position.x = 0.14 * s;
-      earR.rotation.z = -0.5;
-      root.add(earR);
-    }
-
-    // Antlers for deer/moose
-    if (def.species === 'deer' || def.species === 'moose') {
-      const antlerMat = new THREE.MeshLambertMaterial({ color: 0x8b7a63, flatShading: true });
-      const antlerScale = def.species === 'moose' ? 1.3 : 1.0;
-      for (const side of [-1, 1]) {
-        const a1 = new THREE.Mesh(new THREE.BoxGeometry(0.04 * s, 0.35 * s * antlerScale, 0.04 * s), antlerMat);
-        a1.position.set(side * 0.1 * s, headY + 0.32 * s * antlerScale, headZ - 0.05 * s);
-        a1.rotation.z = side * 0.35;
-        root.add(a1);
-        const a2 = new THREE.Mesh(new THREE.BoxGeometry(0.04 * s, 0.22 * s * antlerScale, 0.04 * s), antlerMat);
-        a2.position.set(side * 0.2 * s, headY + 0.42 * s * antlerScale, headZ + 0.02 * s);
-        a2.rotation.z = side * 0.9;
-        root.add(a2);
-        if (def.species === 'moose') {
-          const paddle = new THREE.Mesh(new THREE.BoxGeometry(0.22 * s, 0.02 * s, 0.18 * s), antlerMat);
-          paddle.position.set(side * 0.28 * s, headY + 0.5 * s, headZ);
-          paddle.rotation.z = side * 0.2;
-          root.add(paddle);
-        }
-      }
-    }
-
-    // Legs
-    const legGeo = new THREE.BoxGeometry(0.1 * s, 0.55 * s, 0.1 * s);
-    const legPositions: [number, number, string][] = [
-      [-0.22 * s, 0.38 * s, 'leg_fl'],
-      [0.22 * s, 0.38 * s, 'leg_fr'],
-      [-0.22 * s, -0.38 * s, 'leg_bl'],
-      [0.22 * s, -0.38 * s, 'leg_br'],
-    ];
-    for (const [lx, lz, name] of legPositions) {
-      const leg = new THREE.Mesh(legGeo, darkMat);
-      leg.position.set(lx, 0.28 * s, lz);
-      leg.name = name;
-      root.add(leg);
-    }
-
-    // Tail
-    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.12 * s, 0.12 * s, 0.12 * s), bellyMat);
-    tail.position.set(0, 0.8 * s, -0.62 * s);
-    root.add(tail);
-
-    return root;
   }
 }

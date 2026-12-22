@@ -268,6 +268,7 @@ interface QuadSpec {
   chest: number;      // largura do peitoral (1 = igual ao corpo)
   hump: number;       // corcova nos ombros (0 = nenhuma)
   haunch: number;     // volume das coxas traseiras
+  rumpDrop: number;   // >0 garupa mais baixa que os ombros; <0 mais alta
   ruff: number;       // juba/pelos grossos no pescoço
   bristles: number;   // nº de cerdas dorsais
   bristleSize: number;
@@ -297,7 +298,7 @@ function buildQuad(s: QuadSpec, seed: number, flat: boolean): AnimalRig {
   // --- Tronco: 3 elipsoides fundidos (peito, barriga, garupa) em vez de uma caixa
   body.add(blob(m.fur, w, h, len * 0.62, 0, bodyY, 0));
   body.add(blob(m.fur, w * 0.98 * s.chest, h * 1.05, len * 0.45, 0, bodyY + h * 0.03, len * 0.27));
-  body.add(blob(m.fur, w * 0.95, h * 0.95, len * 0.42, 0, bodyY, -len * 0.28));
+  body.add(blob(m.fur, w * 0.95, h * 0.95, len * 0.42, 0, bodyY - h * s.rumpDrop, -len * 0.28));
 
   if (s.hump > 0) body.add(blob(m.fur, w * 0.8, h * (0.5 + s.hump), len * 0.3, 0, bodyY + h * 0.35, len * 0.2));
   if (s.ruff > 0) body.add(blob(m.fur, w * (1 + s.ruff), h * (1 + s.ruff) * 0.9, len * 0.25, 0, bodyY + h * 0.15, len * 0.36));
@@ -306,7 +307,7 @@ function buildQuad(s: QuadSpec, seed: number, flat: boolean): AnimalRig {
     body.add(blob(
       m.fur,
       w * 0.38 * (1 + s.haunch), h * 0.8 * (1 + s.haunch * 0.5), len * 0.3 * (1 + s.haunch * 0.5),
-      sx * w * 0.3, bodyY - h * 0.1, -len * 0.3,
+      sx * w * 0.3, bodyY - h * 0.1 - h * s.rumpDrop, -len * 0.3,
     ));
   }
 
@@ -414,7 +415,7 @@ function buildQuad(s: QuadSpec, seed: number, flat: boolean): AnimalRig {
 
   // --- Cauda
   const tail = new THREE.Group();
-  tail.position.set(0, bodyY + h * 0.2, -len * 0.5);
+  tail.position.set(0, bodyY + h * 0.2 - h * s.rumpDrop, -len * 0.5);
   if (s.tail.puff) {
     tail.add(blob(m.limb, s.tail.thick * 2, s.tail.thick * 2, s.tail.thick * 2, 0, 0, -s.tail.thick, [6, 5]));
   } else {
@@ -549,60 +550,68 @@ function buildBird(s: BirdSpec, seed: number, flat: boolean): AnimalRig {
 /* ------------------------------------------------------------------ */
 /* Espécies                                                            */
 /* ------------------------------------------------------------------ */
+/* Proporções baseadas em medidas reais (metros). "cernelha" = altura nos
+ * ombros. Altura da cernelha ≈ legLen + 0.7 * body.h (+ corcova).
+ * rumpDrop > 0 = garupa mais baixa que os ombros; < 0 = garupa mais alta. */
 
 const Q: QuadSpec = {
   kind: 'quad', scale: 1,
   palette: { back: '#7a5a3a', belly: '#c8b08a' },
-  body: { len: 1.2, h: 0.55, w: 0.45 },
-  chest: 1, hump: 0, haunch: 0.3, ruff: 0, bristles: 0, bristleSize: 1,
-  legLen: 0.8, legThick: 0.09, paw: false,
-  neck: { len: 0.4, thick: 0.17, angle: 0.8 }, headDown: 0.5,
-  head: { len: 0.4, thick: 0.15, snout: 0.5 },
-  ear: { len: 0.15, w: 0.05, tilt: 0.3, spread: 0.5 },
+  body: { len: 1.2, h: 0.5, w: 0.35 },
+  chest: 1, hump: 0, haunch: 0.3, ruff: 0, bristles: 0, bristleSize: 1, rumpDrop: 0,
+  legLen: 0.6, legThick: 0.05, paw: false,
+  neck: { len: 0.4, thick: 0.12, angle: 0.7 }, headDown: 0.5,
+  head: { len: 0.35, thick: 0.09, snout: 0.5 },
+  ear: { len: 0.12, w: 0.05, tilt: 0.3, spread: 0.5 },
   tail: { len: 0.2, thick: 0.05, up: 0.3, puff: false },
   gait: 'trot',
 };
 const q = (o: Partial<QuadSpec>): QuadSpec => ({ ...Q, ...o });
 
+// Cervo: cernelha ~1,0 m, corpo esguio, pescoço fino, patas finas
 const DEER = q({
-  palette: { back: '#7a4e2c', belly: '#d2b48c', legs: '#9a7a52', dark: '#1c1410', pattern: 'none' },
-  body: { len: 1.3, h: 0.55, w: 0.4 }, legLen: 0.95, legThick: 0.06,
-  neck: { len: 0.5, thick: 0.12, angle: 0.75 }, headDown: 0.45,
-  head: { len: 0.38, thick: 0.1, snout: 0.45 },
-  ear: { len: 0.17, w: 0.06, tilt: 0.25, spread: 0.7 },
-  tail: { len: 0.15, thick: 0.05, up: 0.4, puff: false },
-  antlers: { type: 'branched', size: 0.45, tines: 3 },
+  palette: { back: '#7a4e2c', belly: '#d2b48c', legs: '#9a7a52', dark: '#1c1410' },
+  body: { len: 1.25, h: 0.48, w: 0.3 }, haunch: 0.25, rumpDrop: -0.06,
+  legLen: 0.66, legThick: 0.042,
+  neck: { len: 0.5, thick: 0.09, angle: 0.6 }, headDown: 0.5,
+  head: { len: 0.33, thick: 0.075, snout: 0.5 },
+  ear: { len: 0.15, w: 0.05, tilt: 0.25, spread: 0.7 },
+  tail: { len: 0.15, thick: 0.04, up: 0.4, puff: false },
+  antlers: { type: 'branched', size: 0.4, tines: 3 },
 });
 
+// Alce: cernelha ~1,95 m (com corcova), patas muito longas, cabeça longa e caída
 const MOOSE = q({
   palette: { back: '#32241b', belly: '#5a4636', legs: '#85766a', dark: '#120d0a' },
-  body: { len: 2.0, h: 0.95, w: 0.7 }, hump: 0.5, chest: 1.05, haunch: 0.15,
-  legLen: 1.5, legThick: 0.12,
-  neck: { len: 0.7, thick: 0.26, angle: 0.95 }, headDown: 0.95,
-  head: { len: 0.85, thick: 0.19, snout: 0.8 },
-  ear: { len: 0.26, w: 0.09, tilt: 0.2, spread: 0.9 },
-  tail: { len: 0.12, thick: 0.05, up: 0.2, puff: false },
-  antlers: { type: 'palmate', size: 0.8 }, dewlap: true,
+  body: { len: 2.2, h: 0.85, w: 0.6 }, hump: 0.3, haunch: 0.15, rumpDrop: 0.05,
+  legLen: 1.15, legThick: 0.07,
+  neck: { len: 0.6, thick: 0.2, angle: 0.9 }, headDown: 0.9,
+  head: { len: 0.75, thick: 0.15, snout: 0.8 },
+  ear: { len: 0.24, w: 0.08, tilt: 0.2, spread: 0.9 },
+  tail: { len: 0.1, thick: 0.04, up: 0.2, puff: false },
+  antlers: { type: 'palmate', size: 0.7 }, dewlap: true,
 });
 
+// Javali: cernelha ~0,85 m, corpo compacto, patas curtas, ombros altos e garupa baixa
 const BOAR = q({
   palette: { back: '#3a3028', belly: '#5a4a3c', dark: '#120e0b', bone: '#e2d8bc' },
-  body: { len: 1.1, h: 0.6, w: 0.5 }, hump: 0.25, haunch: 0.2, bristles: 6, bristleSize: 1,
-  legLen: 0.5, legThick: 0.06,
-  neck: { len: 0.2, thick: 0.28, angle: 0.55 }, headDown: 0.4,
-  head: { len: 0.5, thick: 0.19, snout: 0.45 },
-  ear: { len: 0.14, w: 0.06, tilt: 0.1, spread: 0.6 },
+  body: { len: 1.15, h: 0.5, w: 0.34 }, hump: 0.25, haunch: 0.2, rumpDrop: 0.1, bristles: 6,
+  legLen: 0.42, legThick: 0.05,
+  neck: { len: 0.14, thick: 0.22, angle: 0.5 }, headDown: 0.45,
+  head: { len: 0.46, thick: 0.13, snout: 0.42 },
+  ear: { len: 0.12, w: 0.055, tilt: 0.1, spread: 0.6 },
   tail: { len: 0.2, thick: 0.02, up: 0.5, puff: false },
-  tusks: 1,
+  tusks: 0.6,
 });
 
+// Urso: cernelha ~1,1 m (corcova), corpo longo e largo, patas curtas e grossas
 const BEAR = q({
   palette: { back: '#3d2a1c', belly: '#4f3a28', dark: '#120d09' },
-  body: { len: 1.5, h: 0.8, w: 0.65 }, hump: 0.35, chest: 1.05, haunch: 0.2,
-  legLen: 0.7, legThick: 0.15, paw: true,
-  neck: { len: 0.3, thick: 0.32, angle: 0.8 }, headDown: 0.45,
-  head: { len: 0.4, thick: 0.21, snout: 0.5 },
-  ear: { len: 0.07, w: 0.08, tilt: 0, spread: 0.5 },
+  body: { len: 1.5, h: 0.62, w: 0.55 }, hump: 0.3, chest: 1.05, haunch: 0.2, rumpDrop: 0.05,
+  legLen: 0.5, legThick: 0.11, paw: true,
+  neck: { len: 0.22, thick: 0.24, angle: 0.7 }, headDown: 0.4,
+  head: { len: 0.3, thick: 0.14, snout: 0.55 },
+  ear: { len: 0.06, w: 0.07, tilt: 0, spread: 0.5 },
   tail: { len: 0.1, thick: 0.05, up: 0.1, puff: true },
 });
 
@@ -612,82 +621,90 @@ const SPECIES: Record<AnimalId, QuadSpec | BirdSpec> = {
   boar: BOAR,
   bear: BEAR,
 
+  // Lebre: cernelha ~0,28 m, garupa alta, orelhas de ~11 cm
   hare: q({
     palette: { back: '#8a6a45', belly: '#d8c9a8', legs: '#a38660', dark: '#2a1c12' },
-    body: { len: 0.5, h: 0.2, w: 0.16 }, haunch: 1.0,
-    legLen: 0.28, legThick: 0.035,
-    neck: { len: 0.1, thick: 0.07, angle: 0.9 }, headDown: 0.4,
-    head: { len: 0.17, thick: 0.06, snout: 0.5 },
-    ear: { len: 0.22, w: 0.04, tilt: 0.35, spread: 0.2 },
-    tail: { len: 0.08, thick: 0.04, up: 0.3, puff: true },
+    body: { len: 0.38, h: 0.17, w: 0.12 }, haunch: 1.0, rumpDrop: -0.3,
+    legLen: 0.17, legThick: 0.028,
+    neck: { len: 0.08, thick: 0.05, angle: 0.9 }, headDown: 0.35,
+    head: { len: 0.13, thick: 0.045, snout: 0.5 },
+    ear: { len: 0.11, w: 0.03, tilt: 0.35, spread: 0.2 },
+    tail: { len: 0.07, thick: 0.035, up: 0.3, puff: true },
     gait: 'bound',
   }),
 
+  // Coelho: cernelha ~0,21 m, mais redondo, orelhas curtas (~7,5 cm)
   rabbit: q({
     palette: { back: '#6e6458', belly: '#cfc4b0', legs: '#867a6a', dark: '#241a12' },
-    body: { len: 0.38, h: 0.17, w: 0.15 }, haunch: 0.8,
-    legLen: 0.2, legThick: 0.03,
-    neck: { len: 0.08, thick: 0.065, angle: 0.8 }, headDown: 0.35,
-    head: { len: 0.13, thick: 0.055, snout: 0.55 },
-    ear: { len: 0.12, w: 0.035, tilt: 0.2, spread: 0.3 },
-    tail: { len: 0.06, thick: 0.035, up: 0.3, puff: true },
+    body: { len: 0.3, h: 0.14, w: 0.11 }, haunch: 0.8, rumpDrop: -0.2,
+    legLen: 0.11, legThick: 0.024,
+    neck: { len: 0.06, thick: 0.045, angle: 0.8 }, headDown: 0.35,
+    head: { len: 0.1, thick: 0.04, snout: 0.55 },
+    ear: { len: 0.075, w: 0.028, tilt: 0.2, spread: 0.3 },
+    tail: { len: 0.05, thick: 0.03, up: 0.3, puff: true },
     gait: 'bound',
   }),
 
+  // Lobo: cernelha ~0,75 m, tórax profundo e estreito, patas longas, focinho longo
   wolf: q({
     palette: { back: '#6f6c66', belly: '#cfc8bb', legs: '#8e8a80', dark: '#141210', eye: '#e8c24a' },
-    body: { len: 1.1, h: 0.38, w: 0.28 }, chest: 1.1, ruff: 0.25, haunch: 0.15,
-    legLen: 0.6, legThick: 0.05, paw: true,
-    neck: { len: 0.3, thick: 0.13, angle: 1.0 }, headDown: 0.55,
-    head: { len: 0.34, thick: 0.1, snout: 0.5 },
-    ear: { len: 0.12, w: 0.05, tilt: 0, spread: 0.1 },
-    tail: { len: 0.45, thick: 0.065, up: -0.35, puff: false },
+    body: { len: 0.9, h: 0.32, w: 0.2 }, chest: 1.1, ruff: 0.3, haunch: 0.15,
+    legLen: 0.53, legThick: 0.035, paw: true,
+    neck: { len: 0.25, thick: 0.09, angle: 1.0 }, headDown: 0.55,
+    head: { len: 0.28, thick: 0.075, snout: 0.5 },
+    ear: { len: 0.1, w: 0.045, tilt: 0, spread: 0.1 },
+    tail: { len: 0.38, thick: 0.05, up: -0.35, puff: false },
   }),
 
+  // Puma: cernelha ~0,68 m, corpo longo e baixo, cabeça pequena e redonda, cauda longa
   cougar: q({
     palette: { back: '#a8825a', belly: '#e0cfae', legs: '#b99468', dark: '#1a120c', eye: '#d6c25a' },
-    body: { len: 1.2, h: 0.38, w: 0.27 }, chest: 1.0, haunch: 0.3,
-    legLen: 0.6, legThick: 0.06, paw: true,
-    neck: { len: 0.3, thick: 0.14, angle: 0.95 }, headDown: 0.6,
-    head: { len: 0.26, thick: 0.115, snout: 0.7 },
-    ear: { len: 0.07, w: 0.05, tilt: 0, spread: 0.4 },
-    tail: { len: 0.9, thick: 0.045, up: -0.12, puff: false },
+    body: { len: 0.95, h: 0.3, w: 0.22 }, haunch: 0.35, rumpDrop: -0.05,
+    legLen: 0.45, legThick: 0.045, paw: true,
+    neck: { len: 0.2, thick: 0.1, angle: 0.95 }, headDown: 0.6,
+    head: { len: 0.22, thick: 0.09, snout: 0.7 },
+    ear: { len: 0.055, w: 0.04, tilt: 0, spread: 0.4 },
+    tail: { len: 0.8, thick: 0.04, up: -0.12, puff: false },
   }),
 
+  // Raposa: cernelha ~0,40 m, esguia, cauda volumosa
   fox: q({
     palette: { back: '#c4592a', belly: '#efe6d6', legs: '#2a2018', dark: '#120c08' },
-    body: { len: 0.6, h: 0.22, w: 0.17 }, haunch: 0.15,
-    legLen: 0.35, legThick: 0.03, paw: true,
-    neck: { len: 0.15, thick: 0.085, angle: 1.0 }, headDown: 0.5,
-    head: { len: 0.22, thick: 0.07, snout: 0.35 },
-    ear: { len: 0.1, w: 0.045, tilt: 0, spread: 0.15 },
-    tail: { len: 0.45, thick: 0.075, up: -0.1, puff: false },
+    body: { len: 0.55, h: 0.2, w: 0.14 }, haunch: 0.15,
+    legLen: 0.26, legThick: 0.022, paw: true,
+    neck: { len: 0.12, thick: 0.065, angle: 1.0 }, headDown: 0.5,
+    head: { len: 0.17, thick: 0.055, snout: 0.35 },
+    ear: { len: 0.08, w: 0.035, tilt: 0, spread: 0.15 },
+    tail: { len: 0.4, thick: 0.07, up: -0.1, puff: false },
   }),
 
+  // Guaxinim/texugo: cernelha ~0,29 m, baixo, atarracado, barriga quase no chão
   badger_raccoon: q({
-    palette: { back: '#6b6b68', belly: '#8d8a84', legs: '#2f2c2a', dark: '#100e0d', pattern: 'none' },
-    body: { len: 0.65, h: 0.3, w: 0.28 }, chest: 1.0, haunch: 0.3, ruff: 0.1,
-    legLen: 0.2, legThick: 0.045, paw: true,
-    neck: { len: 0.1, thick: 0.13, angle: 0.8 }, headDown: 0.45,
-    head: { len: 0.2, thick: 0.095, snout: 0.45 },
-    ear: { len: 0.06, w: 0.045, tilt: 0, spread: 0.4 },
-    tail: { len: 0.28, thick: 0.06, up: -0.2, puff: false },
+    palette: { back: '#6b6b68', belly: '#8d8a84', legs: '#2f2c2a', dark: '#100e0d' },
+    body: { len: 0.5, h: 0.25, w: 0.24 }, haunch: 0.3, ruff: 0.1,
+    legLen: 0.12, legThick: 0.035, paw: true,
+    neck: { len: 0.07, thick: 0.1, angle: 0.8 }, headDown: 0.45,
+    head: { len: 0.14, thick: 0.065, snout: 0.45 },
+    ear: { len: 0.045, w: 0.035, tilt: 0, spread: 0.4 },
+    tail: { len: 0.25, thick: 0.055, up: -0.2, puff: false },
   }),
 
+  // Perdiz: ~30 cm de comprimento total, redonda, cabeça pequena
   partridge: {
     kind: 'bird', scale: 1,
     palette: { back: '#7a6a4a', belly: '#c9bb98', legs: '#b8793a', dark: '#1a120c', bone: '#8a6a3a' },
-    body: { len: 0.3, h: 0.2, w: 0.18 }, legLen: 0.08, legThick: 0.012,
-    neck: { len: 0.07, thick: 0.045, angle: 0.5 }, headR: 0.035, beak: 0.04,
-    tail: { len: 0.12, fan: 5, spread: 0.5, up: 0.2 }, crest: true,
+    body: { len: 0.22, h: 0.14, w: 0.12 }, legLen: 0.06, legThick: 0.009,
+    neck: { len: 0.04, thick: 0.03, angle: 0.5 }, headR: 0.022, beak: 0.02,
+    tail: { len: 0.08, fan: 5, spread: 0.5, up: 0.2 },
   },
 
+  // Peru selvagem: ~0,9 m de altura, pescoço fino, cabeça pequena, leque grande
   wild_turkey: {
     kind: 'bird', scale: 1,
     palette: { back: '#3a2c1f', belly: '#5a4430', legs: '#9a5a4a', dark: '#120d09', bone: '#c9b99a' },
-    body: { len: 0.6, h: 0.38, w: 0.34 }, legLen: 0.28, legThick: 0.025,
-    neck: { len: 0.25, thick: 0.05, angle: 0.35 }, headR: 0.04, beak: 0.05,
-    tail: { len: 0.3, fan: 9, spread: 1.6, up: 0.45 }, wattle: true,
+    body: { len: 0.62, h: 0.34, w: 0.3 }, legLen: 0.3, legThick: 0.02,
+    neck: { len: 0.3, thick: 0.035, angle: 0.3 }, headR: 0.03, beak: 0.03,
+    tail: { len: 0.35, fan: 13, spread: 1.9, up: 0.4 }, wattle: true,
   },
 
   /* --- Lendários: mesma base, escala maior, brilho e detalhes próprios --- */
@@ -699,12 +716,12 @@ const SPECIES: Record<AnimalId, QuadSpec | BirdSpec> = {
   legendary_ghost_stag: {
     ...DEER, scale: 1.25,
     palette: { back: '#e4e2dc', belly: '#f4f1ea', legs: '#d4d0c8', dark: '#b88a8a', bone: '#f2efe4', eye: '#c25a6a', glow: 0.22, noise: 0.05 },
-    antlers: { type: 'branched', size: 0.75, tines: 5 },
+    antlers: { type: 'branched', size: 0.7, tines: 5 },
   },
   legendary_iron_boar: {
-    ...BOAR, scale: 1.55,
+    ...BOAR, scale: 1.45,
     palette: { back: '#1d1b1c', belly: '#34333a', dark: '#09090a', bone: '#cfc9b4', pattern: 'iron', eye: '#ff7a2a' },
-    bristles: 9, bristleSize: 2, tusks: 2,
+    bristles: 9, bristleSize: 2, tusks: 1.6,
   },
 };
 

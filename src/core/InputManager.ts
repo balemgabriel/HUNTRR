@@ -35,11 +35,15 @@ export class InputManager {
   private readonly canvas: HTMLElement;
   private interactPressed = false;
   private cleanPressed = false;
+  private reloadPressed = false;
+  private ammoPressed = false;
   private slot1Pressed = false;
   private slot2Pressed = false;
   private firePressed = false;
   private fireReleased = false;
   private campfirePressed = false;
+  private baitPressed = false;
+  private dropPressed = false;
   private manualCapture = false;
   private captureBlocked = false;
 
@@ -56,7 +60,7 @@ export class InputManager {
     document.addEventListener('selectstart', this.onSelectStart);
     document.addEventListener('contextmenu', this.onContextMenu);
 
-    // Click no canvas para capturar o mouse quando quiser jogar em 1ª pessoa
+    // Click no canvas para capturar o mouse quando quiser jogar em 1Âª pessoa
     this.canvas.addEventListener('click', () => {
       if (!this.isCaptured()) this.requestLock();
     });
@@ -171,6 +175,18 @@ export class InputManager {
     return v;
   }
 
+  consumeReloadPress(): boolean {
+    const v = this.reloadPressed;
+    this.reloadPressed = false;
+    return v;
+  }
+
+  consumeAmmoPress(): boolean {
+    const v = this.ammoPressed;
+    this.ammoPressed = false;
+    return v;
+  }
+
   consumeSlot1Press(): boolean {
     const v = this.slot1Pressed;
     this.slot1Pressed = false;
@@ -201,6 +217,18 @@ export class InputManager {
     return v;
   }
 
+  consumeBaitPress(): boolean {
+    const v = this.baitPressed;
+    this.baitPressed = false;
+    return v;
+  }
+
+  consumeDropPress(): boolean {
+    const v = this.dropPressed;
+    this.dropPressed = false;
+    return v;
+  }
+
   private onPointerLockChange = (): void => {
     const locked = document.pointerLockElement === this.canvas;
     if (locked) {
@@ -221,8 +249,8 @@ export class InputManager {
     const hint = document.getElementById('hint');
     if (!hint) return;
     hint.textContent = this.state.pointerLocked
-      ? 'WASD mover • Shift correr • Ctrl agachar • E interagir • F fogueira • 1/2 arma • R limpar • Tab/Esc mouse'
-      : 'Clique no jogo para olhar com o mouse • WASD mover • E interagir • Tab trava/libera mouse';
+      ? 'WASD mover - Shift correr - Ctrl agachar - E pegar - G soltar - F fogueira - B isca - 1/2 arma - Q munição - R recarregar - C limpar - Tab/Esc mouse'
+      : 'Clique no jogo para olhar - WASD mover - E interagir - 1/2 arma - Q munição - R recarregar - Tab trava/libera mouse';
   }
 
   private onMouseMove = (e: MouseEvent): void => {
@@ -252,9 +280,25 @@ export class InputManager {
     }
   };
 
+  private isGameKey(code: string): boolean {
+    return (
+      code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD' ||
+      code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight' ||
+      code === 'ShiftLeft' || code === 'ShiftRight' ||
+      code === 'ControlLeft' || code === 'ControlRight' ||
+      code === 'KeyE' || code === 'KeyR' || code === 'KeyF' || code === 'KeyV' || code === 'KeyB' || code === 'KeyG' ||
+      code === 'KeyQ' || code === 'KeyC' ||
+      code === 'Digit1' || code === 'Digit2' || code === 'Tab' || code === 'Space'
+    );
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (e.code === 'Tab') {
+    if (this.isGameKey(e.code)) {
+      // Prevent browser shortcuts (Ctrl+W/D/S/A, Ctrl+R etc.) from interfering with gameplay.
       e.preventDefault();
+    }
+
+    if (e.code === 'Tab') {
       if (!e.repeat) this.togglePointerLock();
       return;
     }
@@ -273,10 +317,14 @@ export class InputManager {
     if (e.repeat) return;
     this.applyKey(e.code, true);
     if (e.code === 'KeyE') this.interactPressed = true;
-    if (e.code === 'KeyR') this.cleanPressed = true;
+    if (e.code === 'KeyR') this.reloadPressed = true;
+    if (e.code === 'KeyC') this.cleanPressed = true;
+    if (e.code === 'KeyQ') this.ammoPressed = true;
     if (e.code === 'Digit1') this.slot1Pressed = true;
     if (e.code === 'Digit2') this.slot2Pressed = true;
     if (e.code === 'KeyF') this.campfirePressed = true;
+    if (e.code === 'KeyB') this.baitPressed = true;
+    if (e.code === 'KeyG') this.dropPressed = true;
   };
 
   private onWindowBlur = (): void => {

@@ -84,6 +84,22 @@ canvas {
   text-transform: uppercase;
 }
 
+#status-ammo { color: #e8d7a8; }
+
+#status-reload {
+  position: absolute;
+  bottom: 92px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  color: #f0d79a;
+  text-shadow: 0 1px 4px #000;
+  display: none;
+  white-space: nowrap;
+}
+#status-reload.visible { display: block; }
+
 #pickup-log {
   position: absolute;
   top: 24px;

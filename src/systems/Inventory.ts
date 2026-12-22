@@ -13,7 +13,13 @@ export type InventoryItemId =
   | 'herb_fibra'
   | 'herb_raiz'
   | 'herb_cogumelo'
-  | 'firewood';
+  | 'firewood'
+  | 'arrow_wood'
+  | 'arrow_broad'
+  | 'arrow_light'
+  | 'round_standard'
+  | 'round_soft'
+  | 'round_fmj';
 
 export interface InventoryItemDef {
   id: InventoryItemId;
@@ -37,6 +43,12 @@ export const ITEM_DEFS: Record<InventoryItemId, InventoryItemDef> = {
   herb_raiz: { id: 'herb_raiz', name: 'Raiz amarga', stackable: true },
   herb_cogumelo: { id: 'herb_cogumelo', name: 'Cogumelo silvestre', stackable: true },
   firewood: { id: 'firewood', name: 'Lenha', stackable: true },
+  arrow_wood: { id: 'arrow_wood', name: 'Flecha de madeira', stackable: true },
+  arrow_broad: { id: 'arrow_broad', name: 'Flecha ponta larga', stackable: true },
+  arrow_light: { id: 'arrow_light', name: 'Flecha leve', stackable: true },
+  round_standard: { id: 'round_standard', name: 'Cartucho .30', stackable: true },
+  round_soft: { id: 'round_soft', name: 'Cartucho ponta macia', stackable: true },
+  round_fmj: { id: 'round_fmj', name: 'Cartucho encamisado', stackable: true },
 };
 
 export class Inventory {

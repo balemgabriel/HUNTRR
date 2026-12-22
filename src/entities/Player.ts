@@ -31,6 +31,10 @@ export class Player {
   posture: Posture = 'standing';
   /** Radius used for noise/odor systems (exposed for later sprints). */
   noiseRadius = 0;
+  /** 0..1 load multiplier set by carry system (1 = normal). */
+  carrySpeedMultiplier = 1;
+  /** Whether current load prevents running. */
+  carryBlocksRun = false;
 
   private readonly config: PlayerConfig;
   private readonly velocity = new THREE.Vector3();
@@ -102,12 +106,13 @@ export class Player {
     if (this.posture === 'crouching') {
       speed = this.config.crouchSpeed;
       this.noiseRadius = 3;
-    } else if (state.run && (state.forward || state.backward || state.left || state.right)) {
+    } else if (state.run && !this.carryBlocksRun && (state.forward || state.backward || state.left || state.right)) {
       speed = this.config.runSpeed;
       this.noiseRadius = 40;
     } else if (!state.forward && !state.backward && !state.left && !state.right) {
       this.noiseRadius = 1.5; // parado
     }
+    speed *= this.carrySpeedMultiplier;
 
     // Direction
     const moveX = (state.right ? 1 : 0) - (state.left ? 1 : 0);
@@ -174,7 +179,7 @@ export class Player {
     const el = document.getElementById('status-posture');
     if (!el) return;
     const label =
-      this.posture === 'crouching' ? 'AGACHADO' : this.noiseRadius >= 40 ? 'CORRENDO' : 'EM PÉ';
+      this.posture === 'crouching' ? 'AGACHADO' : this.noiseRadius >= 40 ? 'CORRENDO' : 'EM PE';
     if (el.textContent !== label) el.textContent = label;
   }
 }
