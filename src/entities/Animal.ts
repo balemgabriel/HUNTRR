@@ -109,6 +109,9 @@ export class Animal {
   private fleeTimer = 0;
   private investigateTimer = 0;
   private baitTargetIndex = -1;
+  private deathTime = 0;
+  private deathDir = 1;
+  private deathLegFold = 0;
   private readonly smellSensitivity: number;
 
   constructor(
@@ -173,13 +176,44 @@ export class Animal {
 
   private die(): void {
     this.state = 'DEAD';
-    // Lay on side
-    this.meshRoot.rotation.z = Math.PI / 2;
-    this.meshRoot.position.y = 0.18 * this.def.scale;
+    this.deathTime = 0;
+    this.deathDir = Math.random() < 0.5 ? -1 : 1;
+    this.deathLegFold = 0;
+  }
+
+  private updateDeathAnimation(dt: number): void {
+    this.deathTime += dt;
+    // 0..1 over ~0.85s with a soft ease-out and one subtle bounce at the end.
+    const t = Math.min(1, this.deathTime / 0.85);
+    const ease = 1 - Math.pow(1 - t, 3);
+    const bounce = t >= 0.72 && t <= 1 ? Math.sin((t - 0.72) / 0.28 * Math.PI) * 0.06 : 0;
+
+    // Buckle legs first, then topple onto its side.
+    this.deathLegFold = Math.min(1, t * 2.4);
+    this.meshRoot.rotation.z = this.deathDir * (Math.PI / 2) * ease;
+    this.meshRoot.rotation.x = 0.12 * Math.sin(t * Math.PI) * this.deathDir;
+    this.meshRoot.position.y = Math.max(0.08, (1 - ease) * 0.05 + 0.18 * this.def.scale * ease + bounce);
+    this.meshRoot.position.x = this.deathDir * 0.12 * this.def.scale * ease;
+
+    // Neck/head give way as it falls.
+    this.rig.body.position.y = 0;
+    this.rig.body.scale.y = 1;
+    this.rig.neck.rotation.x = this.rig.restNeck + 0.35 * ease;
+    this.rig.head.rotation.z = this.deathDir * 0.25 * ease;
+    for (const leg of this.rig.legs) {
+      leg.hip.rotation.x = leg.restHip + this.deathLegFold * (leg.hind ? 0.55 : -0.55);
+      leg.knee.rotation.x = leg.restKnee + this.deathLegFold * 0.35;
+    }
+    if (this.rig.tail) {
+      this.rig.tail.rotation.y = 0;
+      this.rig.tail.rotation.z = this.deathDir * 0.3 * ease;
+    }
+    for (const ear of this.rig.ears) ear.rotation.y = 0;
   }
 
   update(dt: number, sense?: AnimalSenseContext): void {
     if (this.isDead) {
+      if (this.deathTime < 0.9) this.updateDeathAnimation(dt);
       // keep corpse planted on terrain
       this.group.position.y = this.getGroundHeight(this.group.position.x, this.group.position.z);
       return;

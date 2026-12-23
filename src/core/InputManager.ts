@@ -44,6 +44,7 @@ export class InputManager {
   private campfirePressed = false;
   private baitPressed = false;
   private dropPressed = false;
+  private cartPressed = false;
   private manualCapture = false;
   private captureBlocked = false;
 
@@ -229,6 +230,12 @@ export class InputManager {
     return v;
   }
 
+  consumeCartPress(): boolean {
+    const v = this.cartPressed;
+    this.cartPressed = false;
+    return v;
+  }
+
   private onPointerLockChange = (): void => {
     const locked = document.pointerLockElement === this.canvas;
     if (locked) {
@@ -249,8 +256,8 @@ export class InputManager {
     const hint = document.getElementById('hint');
     if (!hint) return;
     hint.textContent = this.state.pointerLocked
-      ? 'WASD mover - Shift correr - Ctrl agachar - E pegar - G soltar - F fogueira - B isca - 1/2 arma - Q munição - R recarregar - C limpar - Tab/Esc mouse'
-      : 'Clique no jogo para olhar - WASD mover - E interagir - 1/2 arma - Q munição - R recarregar - Tab trava/libera mouse';
+      ? 'WASD mover - Shift correr - Ctrl agachar - E pegar - G soltar - H carruagem - F fogueira - B isca - 1/2 arma - Q munição - R recarregar - C limpar - Tab/Esc mouse'
+      : 'Clique no jogo para olhar - WASD mover - E interagir - H carruagem - 1/2 arma - Q munição - R recarregar - Tab trava/libera mouse';
   }
 
   private onMouseMove = (e: MouseEvent): void => {
@@ -287,7 +294,7 @@ export class InputManager {
       code === 'ShiftLeft' || code === 'ShiftRight' ||
       code === 'ControlLeft' || code === 'ControlRight' ||
       code === 'KeyE' || code === 'KeyR' || code === 'KeyF' || code === 'KeyV' || code === 'KeyB' || code === 'KeyG' ||
-      code === 'KeyQ' || code === 'KeyC' ||
+      code === 'KeyQ' || code === 'KeyC' || code === 'KeyH' ||
       code === 'Digit1' || code === 'Digit2' || code === 'Tab' || code === 'Space'
     );
   }
@@ -325,6 +332,7 @@ export class InputManager {
     if (e.code === 'KeyF') this.campfirePressed = true;
     if (e.code === 'KeyB') this.baitPressed = true;
     if (e.code === 'KeyG') this.dropPressed = true;
+    if (e.code === 'KeyH') this.cartPressed = true;
   };
 
   private onWindowBlur = (): void => {

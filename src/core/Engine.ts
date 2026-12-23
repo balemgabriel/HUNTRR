@@ -68,6 +68,20 @@ export class Engine {
   private readonly beltAnimals: Animal[] = [];
   private shoulderedAnimal: Animal | null = null;
   private readonly carryVisuals: THREE.Group[] = [];
+  private readonly cart: {
+    group: THREE.Group;
+    attached: boolean;
+    items: Array<{
+      species: AnimalSpecies;
+      label: string;
+      carcassId: 'carcass_rabbit' | 'carcass_hare' | 'carcass_deer' | 'carcass_moose';
+      meat: number;
+      pelt: 'pelt_rabbit' | 'pelt_hare' | 'pelt_deer' | 'pelt_moose';
+      trophy?: string;
+      peltPenalty: number;
+    }>;
+    capacity: number;
+  } = { group: new THREE.Group(), attached: false, items: [], capacity: 5 };
   private readonly plants: CollectiblePlant[] = [];
   private readonly firewoodPickups: Array<{ mesh: THREE.Group; position: THREE.Vector3; collected: boolean }> = [];
   private nextPlantId = 1;
@@ -176,6 +190,7 @@ export class Engine {
     this.createFirewoodPickups(35);
     this.createLandmarks();
     this.createCamp();
+    this.createCart();
     this.wind = new WindSystem(this.scene);
     this.spawnAnimals();
 
@@ -266,6 +281,7 @@ export class Engine {
     this.updateOdorSources(dt);
     this.updateAnimals(dt);
     this.updateProjectiles(dt);
+    this.updateCart(dt);
 
     const reloadMessage = this.weapons.updateReload(dt);
     if (reloadMessage) this.showPickupLog(reloadMessage);
@@ -277,6 +293,7 @@ export class Engine {
     this.weapons.render(this.getAimStatus());
     this.handleInteraction();
     this.updateInteractionPrompt();
+    this.updateMinimap();
     this.campfire.update(dt);
   }
 
@@ -340,6 +357,97 @@ export class Engine {
     if (el) el.textContent = this.formatTime();
   }
 
+  private updateMinimap(): void {
+    const canvas = document.getElementById('minimap') as HTMLCanvasElement | null;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const W = canvas.width;
+    const H = canvas.height;
+    const cx = W / 2;
+    const cy = H / 2;
+    const range = 48; // world units visible across half the map
+    const scale = (W / 2) / range;
+
+    const toMap = (x: number, z: number): [number, number] => [
+      cx + (x - this.player.position.x) * scale,
+      cy + (z - this.player.position.z) * scale,
+    ];
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#141d14';
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle grid
+    ctx.strokeStyle = 'rgba(160, 190, 140, 0.08)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= W; i += 32) {
+      ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, H); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(W, i); ctx.stroke();
+    }
+
+    // North indicator
+    ctx.fillStyle = 'rgba(230, 220, 190, 0.75)';
+    ctx.font = 'bold 10px Courier New';
+    ctx.fillText('N', cx - 3, 11);
+
+    const dot = (x: number, z: number, r: number, color: string, ring = false) => {
+      const [mx, my] = toMap(x, z);
+      if (mx < -8 || mx > W + 8 || my < -8 || my > H + 8) return;
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(mx, my, r, 0, Math.PI * 2); ctx.fill();
+      if (ring) {
+        ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    };
+
+    // Camp / campfire / workbenches
+    dot(-4.5, 4.2, 4, '#e8b35c', true); // campfire
+    dot(-6.8, -0.4, 3, '#c9a86a');      // weapon table
+    dot(-2.6, 2.8, 3, '#c9a86a');       // skinning table
+    dot(-8.8, 2.2, 2.5, '#9a8aa0');     // tent
+
+    // Cart
+    dot(this.cart.group.position.x, this.cart.group.position.z, 4, '#b98b52', true);
+
+    // Bait piles
+    for (const bait of this.baitPickups) {
+      dot(bait.pos.x, bait.pos.z, 2.5, '#d98c7c');
+    }
+
+    // Animals (alive vs dead)
+    for (const animal of this.animals) {
+      const p = animal.group.position;
+      dot(p.x, p.z, animal.isDead ? 2.5 : 3, animal.isDead ? '#9a8a7a' : animal.state === 'FLEEING' ? '#e06b5a' : '#9fd27a', true);
+    }
+
+    // Player arrow (facing direction)
+    const yaw = this.player.yaw.rotation.y;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(yaw);
+    ctx.fillStyle = '#f4efe2';
+    ctx.strokeStyle = '#1a1a1a';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -7);
+    ctx.lineTo(5, 6);
+    ctx.lineTo(0, 3);
+    ctx.lineTo(-5, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Border
+    ctx.strokeStyle = 'rgba(201, 168, 106, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+  }
+
   private updateWindUi(): void {
     const el = document.getElementById('status-wind');
     if (!el) return;
@@ -388,6 +496,200 @@ export class Engine {
 
   // ---------- Camp / interactions ----------
 
+  private createCart(): void {
+    const g = this.cart.group;
+    g.name = 'cart';
+
+    const wood = new THREE.MeshLambertMaterial({ color: 0x6f4a2d, flatShading: true });
+    const darkWood = new THREE.MeshLambertMaterial({ color: 0x4a2f1b, flatShading: true });
+    const metal = new THREE.MeshLambertMaterial({ color: 0x6b6b6b, flatShading: true });
+
+    // Bed
+    const bed = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.18, 2.4), wood);
+    bed.position.y = 0.75;
+    bed.castShadow = false;
+    bed.receiveShadow = true;
+    g.add(bed);
+
+    // Side walls
+    const sideGeo = new THREE.BoxGeometry(0.12, 0.55, 2.4);
+    const left = new THREE.Mesh(sideGeo, darkWood); left.position.set(-0.74, 1.02, 0); g.add(left);
+    const right = new THREE.Mesh(sideGeo, darkWood); right.position.set(0.74, 1.02, 0); g.add(right);
+    const front = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.55, 0.12), darkWood); front.position.set(0, 1.02, -1.14); g.add(front);
+    const back = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.45, 0.12), darkWood); back.position.set(0, 0.97, 1.14); g.add(back);
+
+    // Handle
+    const handleL = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 1.2), darkWood);
+    handleL.position.set(-0.28, 0.85, -1.8);
+    g.add(handleL);
+    const handleR = handleL.clone(); handleR.position.set(0.28, 0.85, -1.8); g.add(handleR);
+    const handleBar = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.08, 0.08), darkWood);
+    handleBar.position.set(0, 0.85, -2.36); g.add(handleBar);
+
+    // Axles / wheels
+    const wheelGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.14, 10);
+    const wheelPositions: Array<[number, number, number]> = [
+      [-0.9, 0.42, -0.75], [0.9, 0.42, -0.75], [-0.9, 0.42, 0.75], [0.9, 0.42, 0.75],
+    ];
+    for (const [wx, wy, wz] of wheelPositions) {
+      const wheel = new THREE.Mesh(wheelGeo, metal);
+      wheel.rotation.z = Math.PI / 2;
+      wheel.position.set(wx, wy, wz);
+      g.add(wheel);
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.16, 8), darkWood);
+      hub.rotation.z = Math.PI / 2;
+      hub.position.set(wx, wy, wz);
+      g.add(hub);
+    }
+
+    // Cargo pile visual (hidden when empty)
+    const cargo = new THREE.Group();
+    cargo.name = 'cartCargo';
+    cargo.position.set(0, 0.95, 0);
+    g.add(cargo);
+
+    const startX = -6.5;
+    const startZ = 10.5;
+    g.position.set(startX, this.getTerrainHeight(startX, startZ), startZ);
+    g.rotation.y = Math.PI * 0.15;
+    this.scene.add(g);
+    this.updateCartCargoVisual();
+  }
+
+  private updateCartCargoVisual(): void {
+    const cargo = this.cart.group.getObjectByName('cartCargo') as THREE.Group | null;
+    if (!cargo) return;
+    while (cargo.children.length > 0) cargo.remove(cargo.children[0]);
+
+    this.cart.items.forEach((item, i) => {
+      const isLarge = item.species === 'moose' || item.species === 'deer';
+      const scale = isLarge ? (item.species === 'moose' ? 0.5 : 0.42) : 0.28;
+      const mat = new THREE.MeshLambertMaterial({ color: item.species === 'moose' ? 0x5b4634 : item.species === 'deer' ? 0x8a6546 : 0x8d7760, flatShading: true });
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.9 * scale * 1.8, 0.45 * scale * 1.8, 1.2 * scale * 1.8), mat);
+      body.position.set((i % 2 === 0 ? -0.25 : 0.25), Math.floor(i / 2) * 0.22, -0.45 + (i % 3) * 0.35);
+      body.rotation.y = (i % 2 === 0 ? 0.2 : -0.2);
+      cargo.add(body);
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.35 * scale * 1.8, 0.3 * scale * 1.8, 0.4 * scale * 1.8), mat);
+      head.position.set(body.position.x + 0.05, body.position.y + 0.08, body.position.z + 0.38);
+      cargo.add(head);
+    });
+  }
+
+  private isNearCart(radius = 2.4): boolean {
+    return this.player.position.distanceTo(this.cart.group.position) < radius;
+  }
+
+  private getCartHandleWorldPos(): THREE.Vector3 {
+    const local = new THREE.Vector3(0, 0.85, -2.1);
+    return this.cart.group.localToWorld(local.clone());
+  }
+
+  private updateCart(dt: number): void {
+    // Keep cart grounded
+    const p = this.cart.group.position;
+    p.y = this.getTerrainHeight(p.x, p.z);
+
+    if (!this.cart.attached) return;
+
+    // Pull point behind player
+    const back = this.player.forward.clone().multiplyScalar(-2.1);
+    const target = this.player.position.clone().add(back);
+    target.y = this.getTerrainHeight(target.x, target.z);
+
+    const toTarget = target.sub(p);
+    toTarget.y = 0;
+    const dist = toTarget.length();
+    if (dist > 0.02) {
+      const follow = Math.min(dist, dist * Math.min(1, dt * 5.5));
+      this.cart.group.position.addScaledVector(toTarget.normalize(), follow);
+      this.cart.group.position.y = this.getTerrainHeight(this.cart.group.position.x, this.cart.group.position.z);
+    }
+
+    // Face cart toward player
+    const look = this.player.position.clone().sub(this.cart.group.position);
+    look.y = 0;
+    if (look.lengthSq() > 0.001) {
+      const desired = Math.atan2(look.x, look.z);
+      this.cart.group.rotation.y = this.lerpAngle(this.cart.group.rotation.y, desired, 1 - Math.exp(-5 * dt));
+    }
+
+    // If player gets too far, detach
+    if (this.player.position.distanceTo(this.cart.group.position) > 4.2) {
+      this.cart.attached = false;
+      this.updateCarryStats();
+      this.showPickupLog('Você soltou a carruagem (muito longe).');
+    }
+  }
+
+  private toggleCartPull(): void {
+    if (this.cart.attached) {
+      this.cart.attached = false;
+      this.updateCarryStats();
+      this.showPickupLog('Carruagem solta.');
+      return;
+    }
+    if (!this.isNearCart(2.8)) {
+      this.showPickupLog('Aproxime-se da carruagem para puxar.');
+      return;
+    }
+    if (this.shoulderedAnimal) {
+      this.showPickupLog('Você está carregando um animal nos ombros. Coloque na carruagem (E) ou solte (G) antes de puxar.');
+      return;
+    }
+    this.cart.attached = true;
+    this.updateCarryStats();
+    this.showPickupLog(`Puxando carruagem (${this.cart.items.length}/${this.cart.capacity} carcaças). [H] soltar.`);
+  }
+
+  private tryLoadOrUnloadCart(): boolean {
+    if (!this.isNearCart(2.8)) return false;
+
+    // Load shouldered medium/large animal
+    if (this.shoulderedAnimal) {
+      const species = this.shoulderedAnimal.def.species;
+      if (species !== 'deer' && species !== 'moose') {
+        this.showPickupLog('A carruagem só aceita carcaças médias/grandes (cervo, alce).');
+        return true;
+      }
+      if (this.cart.items.length >= this.cart.capacity) {
+        this.showPickupLog('Carruagem cheia (5/5).');
+        return true;
+      }
+      const a = this.shoulderedAnimal;
+      const mapping = {
+        deer: { carcassId: 'carcass_deer' as const, meat: 3, pelt: 'pelt_deer' as const, label: 'Carcaça de cervo', trophy: 'Galhada de cervo' },
+        moose: { carcassId: 'carcass_moose' as const, meat: 5, pelt: 'pelt_moose' as const, label: 'Carcaça de alce', trophy: 'Chifres de alce' },
+      };
+      const info = mapping[species];
+      this.cart.items.push({ species, label: info.label, carcassId: info.carcassId, meat: info.meat, pelt: info.pelt, trophy: info.trophy, peltPenalty: a.peltPenalty });
+      this.shoulderedAnimal = null;
+      const visual = this.carryVisuals.pop();
+      if (visual) this.player.pitch.remove(visual);
+      this.updateCartCargoVisual();
+      this.updateCarryStats();
+      this.showPickupLog(`${info.label} colocada na carruagem (${this.cart.items.length}/${this.cart.capacity}).`);
+      return true;
+    }
+
+    // Unload to shoulders if free
+    if (this.cart.items.length > 0 && this.beltAnimals.length === 0 && !this.shoulderedAnimal) {
+      const item = this.cart.items.pop()!;
+      // Offscene proxy so it can be carried and processed like any other carcass.
+      const proxy = new Animal(item.species, this.cart.group.position.clone(), (x,z)=>this.getTerrainHeight(x,z), this.terrainSize/2 - 4);
+      proxy.takeDamage(9999);
+      proxy.harvested = true;
+      proxy.peltPenalty = item.peltPenalty;
+      this.shoulderedAnimal = proxy;
+      this.createCarryVisual(proxy, 0);
+      this.updateCartCargoVisual();
+      this.updateCarryStats();
+      this.showPickupLog(`${item.label} retirada da carruagem.`);
+      return true;
+    }
+
+    return false;
+  }
+
   private createCamp(): void {
     this.camp = new Camp((x, z) => this.getTerrainHeight(x, z));
     this.scene.add(this.camp.group);
@@ -404,6 +706,14 @@ export class Engine {
   private handleInteraction(): void {
     if (!this.input.consumeInteractPress()) return;
     if (!this.input.state.pointerLocked) return;
+
+    // Cart interactions (load/unload)
+    if (this.isNearCart(2.8)) {
+      if (this.shoulderedAnimal || (this.cart.items.length > 0 && this.beltAnimals.length === 0 && !this.shoulderedAnimal)) {
+        const handled = this.tryLoadOrUnloadCart();
+        if (handled) return;
+      }
+    }
 
     // Priority: pick up dead animal (belt for small, shoulder for large)
     const dead = this.getNearbyDeadAnimal();
@@ -507,6 +817,10 @@ export class Engine {
       this.dropCarriedAnimal();
     }
 
+    if (this.input.consumeCartPress()) {
+      this.toggleCartPull();
+    }
+
     if (this.bowDrawing && !this.input.state.pointerLocked) {
       this.cancelBowDraw();
     }
@@ -556,10 +870,19 @@ export class Engine {
     if (!this.promptEl) return;
     let text: string | null = null;
 
-    const dead = this.getNearbyDeadAnimal();
-    if (dead) {
-      text = `[E] Coletar ${dead.def.name.toLowerCase()}`;
+    if (this.isNearCart(2.8)) {
+      if (this.shoulderedAnimal) {
+        text = `[E] Colocar ${this.shoulderedAnimal.def.name.toLowerCase()} na carruagem (${this.cart.items.length}/${this.cart.capacity})   [H] Puxar/soltar`;
+      } else if (this.cart.items.length > 0 && this.beltAnimals.length === 0) {
+        text = `[E] Retirar carcaça da carruagem (${this.cart.items.length}/${this.cart.capacity})   [H] Puxar/soltar`;
+      } else {
+        text = `[H] Puxar carruagem (${this.cart.items.length}/${this.cart.capacity})`;
+      }
     } else {
+      const dead = this.getNearbyDeadAnimal();
+      if (dead) {
+        text = `[E] Coletar ${dead.def.name.toLowerCase()}`;
+      } else {
       const plant = this.getNearbyPlant();
       if (plant) {
         text = `[E] Coletar ${plant.name.toLowerCase()}`;
@@ -575,6 +898,7 @@ export class Engine {
           const camp = this.getNearbyCampInteractable();
           if (camp) text = camp.label;
         }
+      }
       }
     }
 
@@ -838,31 +1162,166 @@ export class Engine {
 
   private drawCarcass(ctx: CanvasRenderingContext2D, W: number, H: number, mg: any): void {
     const cx = W * 0.5;
-    const cy = H * 0.56;
-    const rw = W * 0.26;
-    const rh = H * 0.18;
-    // body
-    ctx.fillStyle = '#7a5a42';
-    this.roundRect(ctx, cx - rw, cy - rh, rw * 2, rh * 2, 28);
+    const cy = H * 0.57;
+    const id = String(mg.carcassId ?? '');
+    const isLarge = id.includes('moose') || id.includes('deer');
+    const isMoose = id.includes('moose');
+    const bodyW = W * (isMoose ? 0.3 : isLarge ? 0.28 : 0.24);
+    const bodyH = H * (isMoose ? 0.17 : isLarge ? 0.15 : 0.13);
+
+    // Soft shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath();
+    ctx.ellipse(cx + 8, cy + bodyH * 0.95, bodyW * 1.05, bodyH * 0.55, 0, 0, Math.PI * 2);
     ctx.fill();
-    // belly
-    ctx.fillStyle = '#9a7a5f';
-    this.roundRect(ctx, cx - rw * 0.75, cy - rh * 0.55, rw * 1.5, rh * 1.1, 20);
+
+    // Hind legs (behind body)
+    const legColor = '#5a3f2f';
+    const hoofColor = '#2f2722';
+    const drawLeg = (lx: number, ly: number, len: number, ang: number, thick: number) => {
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(ang);
+      ctx.fillStyle = legColor;
+      this.roundRect(ctx, -thick / 2, 0, thick, len, thick * 0.25);
+      ctx.fill();
+      ctx.fillStyle = hoofColor;
+      this.roundRect(ctx, -thick / 2 - 1, len - 6, thick + 2, 8, 2);
+      ctx.fill();
+      ctx.restore();
+    };
+    const legLen = bodyH * (isLarge ? 1.15 : 0.95);
+    const legThick = bodyW * 0.1;
+    drawLeg(cx - bodyW * 0.52, cy + bodyH * 0.35, legLen, 0.18, legThick);
+    drawLeg(cx - bodyW * 0.28, cy + bodyH * 0.42, legLen * 0.95, 0.06, legThick);
+    drawLeg(cx + bodyW * 0.18, cy + bodyH * 0.42, legLen * 0.95, -0.04, legThick);
+    drawLeg(cx + bodyW * 0.42, cy + bodyH * 0.35, legLen, -0.16, legThick);
+
+    // Tail
+    ctx.fillStyle = '#6a4a38';
+    ctx.beginPath();
+    ctx.ellipse(cx - bodyW * 1.02, cy - bodyH * 0.05, bodyW * 0.09, bodyH * 0.18, -0.4, 0, Math.PI * 2);
     ctx.fill();
-    // head
-    ctx.fillStyle = '#6f523d';
-    ctx.fillRect(cx + rw * 0.75, cy - rh * 0.45, rw * 0.45, rh * 0.7);
-    // legs
-    ctx.fillStyle = '#5a4332';
-    const legY = cy + rh * 0.6;
-    for (const lx of [-0.55, -0.2, 0.15, 0.5]) {
-      ctx.fillRect(cx + rw * lx, legY, rw * 0.12, rh * 0.75);
+
+    // Main body
+    const furBase = isMoose ? '#6b4a35' : isLarge ? '#8a6348' : '#8b6a50';
+    const furLight = isMoose ? '#8a664d' : isLarge ? '#b08767' : '#b49174';
+    ctx.fillStyle = furBase;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, bodyW, bodyH, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Chest/shoulder bump
+    ctx.fillStyle = furBase;
+    ctx.beginPath();
+    ctx.ellipse(cx + bodyW * 0.45, cy - bodyH * 0.05, bodyW * 0.42, bodyH * 0.82, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Belly
+    ctx.fillStyle = furLight;
+    ctx.beginPath();
+    ctx.ellipse(cx - bodyW * 0.05, cy + bodyH * 0.18, bodyW * 0.72, bodyH * 0.58, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Fur strokes
+    ctx.strokeStyle = 'rgba(40,25,15,0.18)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i < 18; i++) {
+      const sx = cx - bodyW * 0.8 + (i / 17) * bodyW * 1.6;
+      const sy = cy - bodyH * 0.55 + (i % 3) * 6;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + 10, sy + 8);
+      ctx.stroke();
     }
-    // incision opening (after stage 0 progress)
-    if (mg.stageIndex > 0 || mg.incisionProgress > 0) {
+
+    // Neck
+    ctx.fillStyle = furBase;
+    ctx.save();
+    ctx.translate(cx + bodyW * 0.82, cy - bodyH * 0.3);
+    ctx.rotate(-0.35);
+    this.roundRect(ctx, -bodyW * 0.16, -bodyH * 0.35, bodyW * 0.38, bodyH * 0.95, 12);
+    ctx.fill();
+    ctx.restore();
+
+    // Head
+    const hx = cx + bodyW * 1.08;
+    const hy = cy - bodyH * 0.72;
+    ctx.fillStyle = furBase;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, bodyW * 0.34, bodyH * 0.42, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+    // Snout
+    ctx.fillStyle = '#7a5e4b';
+    ctx.beginPath();
+    ctx.ellipse(hx + bodyW * 0.24, hy + bodyH * 0.05, bodyW * 0.18, bodyH * 0.22, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+    // Nose
+    ctx.fillStyle = '#3e2f2a';
+    ctx.beginPath();
+    ctx.ellipse(hx + bodyW * 0.36, hy + bodyH * 0.03, bodyW * 0.05, bodyH * 0.08, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Eye (closed/dead)
+    ctx.strokeStyle = '#2f241d';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(hx - bodyW * 0.02, hy - bodyH * 0.08);
+    ctx.lineTo(hx + bodyW * 0.1, hy - bodyH * 0.02);
+    ctx.moveTo(hx - bodyW * 0.02, hy - bodyH * 0.02);
+    ctx.lineTo(hx + bodyW * 0.1, hy - bodyH * 0.08);
+    ctx.stroke();
+
+    // Ears / antlers
+    if (isMoose || isLarge) {
+      // antlers for deer/moose
+      ctx.strokeStyle = '#8f7a5e';
+      ctx.lineWidth = isMoose ? 5 : 4;
+      ctx.lineCap = 'round';
+      const ax = hx - bodyW * 0.05;
+      const ay = hy - bodyH * 0.35;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ax - 18, ay - 26);
+      ctx.lineTo(ax - 30, ay - 38);
+      ctx.moveTo(ax - 18, ay - 26);
+      ctx.lineTo(ax - 4, ay - 42);
+      ctx.moveTo(ax + 8, ay + 2);
+      ctx.lineTo(ax + 20, ay - 24);
+      ctx.lineTo(ax + 34, ay - 34);
+      ctx.moveTo(ax + 20, ay - 24);
+      ctx.lineTo(ax + 10, ay - 40);
+      ctx.stroke();
+      // ears
+      ctx.fillStyle = '#7d5a45';
+      ctx.beginPath(); ctx.ellipse(hx - bodyW * 0.12, hy - bodyH * 0.28, bodyW * 0.08, bodyH * 0.16, -0.6, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(hx + bodyW * 0.08, hy - bodyH * 0.30, bodyW * 0.08, bodyH * 0.16, 0.6, 0, Math.PI*2); ctx.fill();
+    } else {
+      // long ears for hare/rabbit
+      ctx.fillStyle = '#8f6f5a';
+      ctx.beginPath(); ctx.ellipse(hx - bodyW * 0.1, hy - bodyH * 0.62, bodyW * 0.1, bodyH * 0.55, -0.35, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(hx + bodyW * 0.12, hy - bodyH * 0.66, bodyW * 0.1, bodyH * 0.55, 0.15, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#c7a89a';
+      ctx.beginPath(); ctx.ellipse(hx - bodyW * 0.1, hy - bodyH * 0.62, bodyW * 0.05, bodyH * 0.42, -0.35, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(hx + bodyW * 0.12, hy - bodyH * 0.66, bodyW * 0.05, bodyH * 0.42, 0.15, 0, Math.PI*2); ctx.fill();
+    }
+
+    // Exposed cavity when opened
+    if (mg.stageIndex > 0) {
+      ctx.fillStyle = '#7a2f2f';
+      ctx.beginPath();
+      ctx.ellipse(cx - bodyW * 0.02, cy + bodyH * 0.05, bodyW * 0.45, bodyH * 0.28, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#a44a45';
+      ctx.beginPath();
+      ctx.ellipse(cx + bodyW * 0.08, cy + bodyH * 0.02, bodyW * 0.18, bodyH * 0.16, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Incision line
+    if (mg.incisionProgress > 0) {
       const p = mg.incisionProgress;
-      ctx.strokeStyle = '#cfa7a0';
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#e7c9bf';
+      ctx.lineWidth = 2.5;
       ctx.beginPath();
       const pts = mg.incisionPoints;
       const max = Math.max(1, Math.floor((pts.length - 1) * p));
@@ -870,6 +1329,11 @@ export class Engine {
       for (let i = 1; i <= max; i++) ctx.lineTo(pts[i].x * W, pts[i].y * H);
       ctx.stroke();
     }
+
+    // Small label
+    ctx.fillStyle = 'rgba(255,235,210,0.55)';
+    ctx.font = '12px Courier New';
+    ctx.fillText(isMoose ? 'alce' : isLarge ? 'cervo' : (id.includes('hare') ? 'lebre' : 'coelho'), cx - 18, H * 0.86);
   }
 
   private roundRect(ctx: CanvasRenderingContext2D, x:number,y:number,w:number,h:number,r:number) {
@@ -968,11 +1432,43 @@ export class Engine {
 
     for (const part of mg.parts) {
       if (part.collected) continue;
-      ctx.fillStyle = part.id === 'entrails' ? '#8a5a5a' : part.id === 'trophy' ? '#c8b07a' : '#b06a5a';
-      ctx.fillRect(part.x*W - part.w*W/2, part.y*H - part.h*H/2, part.w*W, part.h*H);
+      const px = part.x * W;
+      const py = part.y * H;
+      const pw = part.w * W;
+      const ph = part.h * H;
+      ctx.save();
+      if (part.id === 'entrails') {
+        ctx.fillStyle = '#7f3f45';
+        ctx.beginPath();
+        ctx.ellipse(px, py, pw * 0.45, ph * 0.36, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#a86a6f';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(px - 6, py, 8, 0.2, Math.PI * 1.2);
+        ctx.arc(px + 8, py + 2, 7, -0.6, Math.PI * 0.8);
+        ctx.stroke();
+      } else if (part.id === 'trophy') {
+        ctx.strokeStyle = '#d6c08a';
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(px - 10, py + 10); ctx.lineTo(px - 20, py - 8); ctx.lineTo(px - 10, py - 16);
+        ctx.moveTo(px + 10, py + 10); ctx.lineTo(px + 20, py - 8); ctx.lineTo(px + 10, py - 16);
+        ctx.stroke();
+        ctx.fillStyle = '#8a6a48';
+        ctx.fillRect(px - 8, py + 4, 16, 10);
+      } else {
+        ctx.fillStyle = '#a3564a';
+        this.roundRect(ctx, px - pw / 2, py - ph / 2, pw, ph, 8);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,220,210,0.25)';
+        ctx.fillRect(px - pw * 0.25, py - ph * 0.25, pw * 0.18, ph * 0.5);
+      }
       ctx.fillStyle = '#f2ead8';
       ctx.font = '12px Courier New';
-      ctx.fillText(part.label, part.x*W - part.w*W/2 + 4, part.y*H + 4);
+      ctx.fillText(part.label, px - pw / 2, py + ph / 2 + 14);
+      ctx.restore();
     }
   }
 
@@ -1019,6 +1515,12 @@ export class Engine {
     t = Math.max(0, Math.min(1, t));
     const cx = ax + abx*t, cy = ay + aby*t;
     return Math.hypot(px-cx, py-cy);
+  }
+
+  private lerpAngle(a: number, b: number, t: number): number {
+    let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
+    if (diff < -Math.PI) diff += Math.PI * 2;
+    return a + diff * t;
   }
 
   private onMinigameKey(e: KeyboardEvent): void {
@@ -2026,6 +2528,12 @@ export class Engine {
     if (this.beltAnimals.length > 0) {
       this.player.carrySpeedMultiplier = Math.max(0.82, 1 - this.beltAnimals.length * 0.05);
       this.player.carryBlocksRun = false;
+      return;
+    }
+    if (this.cart.attached) {
+      const load = this.cart.items.length;
+      this.player.carrySpeedMultiplier = Math.max(0.58, 0.85 - load * 0.04);
+      this.player.carryBlocksRun = load > 2;
       return;
     }
     this.player.carrySpeedMultiplier = 1;

@@ -100,6 +100,17 @@ canvas {
 }
 #status-reload.visible { display: block; }
 
+#minimap {
+  position: absolute;
+  bottom: 24px;
+  right: 24px;
+  width: 160px;
+  height: 160px;
+  border: 1px solid rgba(201, 168, 106, 0.45);
+  background: rgba(12, 18, 12, 0.72);
+  box-shadow: 0 0 0 2px rgba(0,0,0,0.35);
+}
+
 #pickup-log {
   position: absolute;
   top: 24px;
