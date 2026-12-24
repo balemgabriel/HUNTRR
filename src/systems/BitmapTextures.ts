@@ -109,3 +109,69 @@ function makeDither(): string {
 function clamp(v: number): number {
   return Math.max(0, Math.min(255, Math.round(v)));
 }
+
+/** Draw a 32x32 pixel-art weapon icon on the HUD canvas (no smoothing). */
+export function drawWeaponIcon(
+  canvas: HTMLCanvasElement,
+  base: 'bow' | 'rifle' | 'revolver' | 'dagger' | 'lasso',
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, 32, 32);
+
+  const wood = '#9a6b39';
+  const woodDark = '#5e3d1e';
+  const steel = '#c8c4b4';
+  const steelDark = '#74736a';
+  const brass = '#c49a56';
+  const px = (x: number, y: number, w: number, h: number, color: string) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, w, h);
+  };
+
+  switch (base) {
+    case 'bow':
+      // Curved stave + taut string + nocked arrow
+      px(8, 4, 3, 3, woodDark); px(6, 7, 3, 4, wood);
+      px(5, 11, 2, 10, wood); px(6, 21, 3, 4, wood);
+      px(8, 25, 3, 3, woodDark);
+      px(10, 5, 1, 1, steel); px(10, 26, 1, 1, steel);
+      px(10, 6, 1, 20, '#e6d3a8');
+      px(2, 16, 22, 2, woodDark);
+      px(22, 14, 4, 6, steel);
+      px(26, 15, 3, 4, steelDark);
+      break;
+    case 'rifle':
+      // Long barrel, stock and scope
+      px(2, 16, 10, 5, wood); px(3, 20, 7, 3, woodDark);
+      px(11, 14, 18, 3, steel); px(11, 17, 19, 2, steelDark);
+      px(27, 14, 3, 5, steelDark);
+      px(12, 11, 4, 3, steelDark); px(14, 10, 9, 2, steel);
+      px(16, 17, 3, 6, woodDark);
+      px(23, 17, 2, 3, brass);
+      break;
+    case 'revolver':
+      // Cylinder, barrel and grip
+      px(4, 19, 6, 8, wood); px(5, 20, 4, 6, woodDark);
+      px(9, 13, 7, 7, steelDark); px(10, 14, 5, 5, steel);
+      px(16, 13, 13, 3, steel); px(16, 16, 12, 2, steelDark);
+      px(26, 13, 3, 5, steelDark);
+      px(12, 11, 2, 2, brass);
+      break;
+    case 'dagger':
+      // Blade, crossguard and handle
+      px(19, 4, 3, 3, steel); px(18, 7, 4, 9, steel);
+      px(17, 16, 6, 2, brass);
+      px(19, 18, 2, 7, woodDark); px(18, 25, 4, 3, brass);
+      break;
+    case 'lasso':
+      // Coiled loop with trailing rope
+      px(10, 4, 12, 2, wood); px(7, 6, 3, 3, wood); px(22, 6, 3, 3, wood);
+      px(5, 9, 2, 12, wood); px(25, 9, 2, 12, wood);
+      px(7, 21, 3, 3, wood); px(22, 21, 3, 3, wood);
+      px(10, 24, 12, 2, woodDark);
+      px(16, 26, 2, 4, woodDark);
+      break;
+  }
+}

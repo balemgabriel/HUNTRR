@@ -134,7 +134,7 @@ export class Npc {
 
 ## `src/systems/DialogueSystem.ts`
 ```ts
-export interface DialogueOption { key: string; label: string; disabled?: boolean }
+export interface DialogueOption { key: string; label: string; disabled?: boolean; danger?: boolean }
 export interface DialogueData {
   title: string;
   body: string;
@@ -146,12 +146,15 @@ export class DialogueSystem {
   constructor(onOpen?: () => void, onClose?: () => void);
   open(data: DialogueData): void;
   close(): void;
+  update(dt: number): void; // avança o hold das opções danger
   handleKey(code: string): boolean; // true se consumiu a tecla
+  handleKeyUp(code: string): boolean; // cancela hold ao soltar a tecla
   setBody(text: string): void;
 }
 ```
 - Renderiza `#dialogue` no DOM (cria o elemento se não existir), com título, texto e botões clicáveis + atalhos `Digit1`..`Digit4` e `Escape`.
 - `onOpen`/`onClose` são chamados para bloquear/liberar captura do mouse.
+- Opções com `danger: true` (ações ilegais) aparecem como `[SEGURE n]` com barra de progresso em tom avermelhado (`--blood`) e exigem segurar o botão/tecla por `DANGER_HOLD_SECONDS = 0.85`s; soltar antes cancela a ação.
 
 ## `src/systems/EconomySystem.ts` (já implementado)
 `money`, `bounty`, `wantedLevel` (0..5), `heat`, `commitCrime(type, witnessed, bountyValue)`, `triggerAlarm()`, `payBounty()`, `clearWanted()`, `update(dt, lawSeeingPlayer, playerFarFromTown)`, `render()`.

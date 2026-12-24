@@ -38,34 +38,84 @@
     </div>
 
     <div id="hud">
-      <div id="crosshair">+</div>
-      <div id="hint">Clique para jogar &bull; WASD mover &bull; Shift correr &bull; Ctrl agachar &bull; E interagir &bull; Tab/Esc libera o mouse</div>
-      <div id="status">
-        <span id="status-posture">EM PE</span>
-        <span id="status-weapon">Sem arma</span>
-        <span id="status-ammo">Sem munição</span>
-        <span id="status-health">VIDA 100</span>
-        <span id="status-money">$0</span>
-        <span id="status-time">06:00</span>
-        <span id="status-wind">Vento: --</span>
+      <div id="crosshair" class="hidden">+</div>
+      <div id="weapon-hud" class="hidden">
+        <canvas id="weapon-icon" width="32" height="32"></canvas>
+        <div id="weapon-hud-ammo"></div>
       </div>
       <div id="status-wanted"></div>
-      <div id="status-bounty"></div>
-      <div id="status-disguise"></div>
       <div id="status-reload"></div>
       <div id="holdup-bar"><div id="holdup-fill"></div><div id="holdup-label"></div></div>
       <canvas id="minimap" width="160" height="160"></canvas>
       <div id="interaction-prompt"></div>
       <div id="pickup-log"></div>
-      <div id="inventory-panel">
-        <div class="inv-title">INVENTARIO</div>
+      <div id="inventory-panel" class="hidden">
+        <div class="inv-title">INVENTÁRIO <span class="inv-close">[I] FECHAR</span></div>
         <div id="inventory-list"></div>
+        <div id="info-details"></div>
+      </div>
+    </div>
+
+    <div id="pause-menu" class="hidden">
+      <div class="pause-panel">
+        <div class="pause-title">WESTRRN</div>
+        <div class="pause-subtitle">CONTROLES &amp; OPÇÕES</div>
+        <div class="pause-columns">
+          <section class="pause-section">
+            <h2>CONTROLES</h2>
+            <div class="control-list">
+              <div><kbd>WASD</kbd><span>Mover</span></div>
+              <div><kbd>Shift</kbd><span>Correr / galope</span></div>
+              <div><kbd>Ctrl</kbd><span>Agachar</span></div>
+              <div><kbd>Mouse</kbd><span>Olhar / mirar</span></div>
+              <div><kbd>Clique</kbd><span>Atirar / usar arma</span></div>
+              <div><kbd>E</kbd><span>Interagir / montar</span></div>
+              <div><kbd>SEGURE E / CLIQUE</kbd><span class="danger-text">Ações ilegais (roubo, assalto)</span></div>
+              <div><kbd>G</kbd><span>Soltar / desmontar</span></div>
+              <div><kbd>H</kbd><span>Puxar / soltar carruagem</span></div>
+              <div><kbd>F</kbd><span>Fogueira / vender em Fort Mesa</span></div>
+              <div><kbd>B</kbd><span>Colocar isca</span></div>
+              <div><kbd>1..5</kbd><span>Arco, rifle, revólver, adaga, laço</span></div>
+              <div><kbd>X</kbd><span>Alternar variante da arma</span></div>
+              <div><kbd>V</kbd><span>Puxar / embainhar arma</span></div>
+              <div><kbd>Q</kbd><span>Trocar munição</span></div>
+              <div><kbd>R</kbd><span>Recarregar</span></div>
+              <div><kbd>C</kbd><span>Limpar / reabastecer</span></div>
+              <div><kbd>T</kbd><span>Usar remédio</span></div>
+              <div><kbd>M</kbd><span>Bandana (ocultar identidade)</span></div>
+              <div><kbd>I</kbd><span>Inventário</span></div>
+              <div><kbd>P</kbd><span>Ligar / desligar som</span></div>
+              <div><kbd>Tab</kbd><span>Liberar mouse</span></div>
+              <div><kbd>Esc</kbd><span>Abrir / fechar este menu</span></div>
+            </div>
+          </section>
+          <section class="pause-section">
+            <h2>OPÇÕES</h2>
+            <div class="option-row">
+              <span>Som <kbd>P</kbd></span>
+              <button id="pause-audio" type="button" class="option-btn">SOM ON</button>
+            </div>
+            <div class="option-row option-stack">
+              <label for="pause-sens">Sensibilidade do mouse</label>
+              <div class="option-inline">
+                <input id="pause-sens" type="range" min="0.4" max="2" step="0.1" value="1" />
+                <span id="pause-sens-value" class="option-value">1.0</span>
+              </div>
+            </div>
+            <div class="option-row">
+              <span>Inventário <kbd>I</kbd></span>
+              <button id="pause-inventory" type="button" class="option-btn">ABRIR</button>
+            </div>
+            <div class="option-note">Novas opções serão adicionadas neste painel.</div>
+          </section>
+        </div>
+        <button id="pause-resume" type="button" class="pause-resume">VOLTAR AO JOGO <kbd>ESC</kbd></button>
       </div>
     </div>
 
     <div id="minigame" class="hidden">
       <div class="mg-panel mg-panel-wide">
-        <div class="mg-title">PROCESSAMENTO DE CACA</div>
+        <div class="mg-title">PROCESSAMENTO DE CAÇA</div>
         <div id="mg-stage" class="mg-stage"></div>
         <div id="mg-animal" class="mg-animal"></div>
         <canvas id="mg-canvas" width="720" height="360"></canvas>

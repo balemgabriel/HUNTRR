@@ -22,6 +22,10 @@ export class EconomySystem {
   lastCrimeAge = 999;
   robberyLoot = 0;
 
+  /** Optional callback fired whenever the player's cash total changes. */
+  onMoneyChange?: (delta: number) => void;
+  private renderedMoney = this.money;
+
   addMoney(amount: number): void {
     this.money = Math.max(0, this.money + Math.round(amount));
     this.render();
@@ -139,24 +143,16 @@ export class EconomySystem {
     return false;
   }
 
+  /** Formatted wanted stars for the inventory panel (e.g. '★★☆☆☆'). */
+  wantedStars(): string {
+    const level = Math.max(0, Math.min(5, Math.round(this.wantedLevel)));
+    return '★'.repeat(level) + '☆'.repeat(5 - level);
+  }
+
   render(): void {
-    const money = document.getElementById('status-money');
-    if (money) money.textContent = `$${this.money}`;
-
-    const wanted = document.getElementById('status-wanted');
-    if (wanted) {
-      const filled = '★'.repeat(this.wantedLevel);
-      const empty = '☆'.repeat(5 - this.wantedLevel);
-      wanted.textContent = this.wantedLevel > 0 ? `PROCURADO ${filled}${empty}` : '';
-      wanted.classList.toggle('active', this.wantedLevel > 0);
-    }
-
-    const bounty = document.getElementById('status-bounty');
-    if (bounty) {
-      const rep = this.fame > 0 || this.infamy > 0
-        ? ` • FAMA ${this.fame} / INFÂMIA ${this.infamy}` : '';
-      bounty.textContent = (this.bounty > 0 ? `RECOMPENSA $${this.bounty}` : '') + rep;
-      bounty.classList.toggle('visible', this.bounty > 0 || this.fame > 0 || this.infamy > 0);
+    if (this.money !== this.renderedMoney) {
+      this.onMoneyChange?.(this.money - this.renderedMoney);
+      this.renderedMoney = this.money;
     }
   }
 }

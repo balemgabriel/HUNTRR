@@ -517,6 +517,27 @@ export class WeaponSystem {
     return `${selected.short} ${current}/${capacity} • reserva ${reserve}`;
   }
 
+  /** Compact text for the minimal weapon HUD (#weapon-hud-ammo). */
+  hudAmmoText(): string {
+    const base = this.base;
+    const selected = this.selectedAmmoDef;
+    const reserve = this.inventory.get(selected.id);
+
+    if (base === 'bow') {
+      const loadedId = this.loadedAmmo.bow;
+      const loaded = loadedId ? AMMO_DEFS[loadedId].short : '---';
+      const count = loadedId ? 1 : 0;
+      return `FLECHA ${loaded} ${count}/1 • ${reserve}`;
+    }
+
+    if (base === 'dagger') return 'ADAGA • SILENCIOSA';
+    if (base === 'lasso') return 'LAÇO • 10M';
+
+    const capacity = this.def.capacity;
+    const current = base === 'revolver' ? this.revolverMagazine : this.magazine;
+    return `${selected.short} ${current}/${capacity} • ${reserve}`;
+  }
+
   render(extraStatus?: string): void {
     const weaponEl = document.getElementById('status-weapon');
     if (weaponEl) {

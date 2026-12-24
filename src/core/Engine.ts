@@ -20,7 +20,7 @@ import { Town } from '../entities/Town';
 import { Horse } from '../entities/Horse';
 import { Npc, type NpcRole } from '../entities/Npc';
 import { AudioSystem } from '../systems/AudioSystem';
-import { installBitmapTextures } from '../systems/BitmapTextures';
+import { drawWeaponIcon, installBitmapTextures } from '../systems/BitmapTextures';
 
 const TOWN_CENTER_X = 62;
 const TOWN_CENTER_Z = -52;
@@ -112,6 +112,10 @@ export class Engine {
   private readonly npcs: Npc[] = [];
   private mountedHorse: Horse | null = null;
   private holdup: { target: 'bank_teller' | 'bank_vault'; progress: number; duration: number } | null = null;
+  /** Hold-to-steal horse interaction (illegal actions require a held button). */
+  private illegalHold: { horse: Horse; elapsed: number; duration: number } | null = null;
+  private weaponDrawn = false;
+  private pauseOpen = false;
   private alarmActive = false;
   private alarmTimer = 0;
   private lawSeeingPlayer = false;
@@ -126,6 +130,17 @@ export class Engine {
   // UI
   private promptText: string | null = null;
   private promptEl: HTMLElement | null = null;
+  private weaponHudEl: HTMLElement | null = null;
+  private weaponHudAmmoEl: HTMLElement | null = null;
+  private weaponIconEl: HTMLCanvasElement | null = null;
+  private inventoryPanelEl: HTMLElement | null = null;
+  private infoDetailsEl: HTMLElement | null = null;
+  private pauseMenuEl: HTMLElement | null = null;
+  private pauseAudioBtn: HTMLButtonElement | null = null;
+  private pauseSensInput: HTMLInputElement | null = null;
+  private pauseSensValue: HTMLElement | null = null;
+  private lastInfoDetails = '';
+  private lastWeaponHud = '';
 
   // Bow draw
   private bowDrawing = false;
@@ -144,8 +159,16 @@ export class Engine {
   private rifleFlashView!: THREE.Mesh;
   private rifleRecoil = 0;
   private rifleFlashTimer = 0;
+  // Revolver first-person view / feedback
+  private revolverView!: THREE.Group;
+  private revolverCylinder!: THREE.Group;
+  private revolverHammer!: THREE.Mesh;
+  private revolverFlashView!: THREE.Mesh;
+  private revolverRecoil = 0;
+  private revolverFlashTimer = 0;
   private shotNoiseTimer = 0;
   private shotNoiseRadius = 0;
+  private stepAccum = 0;
 
   // Processing minigame
   private minigame: null | {
@@ -175,7 +198,6 @@ export class Engine {
 
   constructor(container: HTMLElement) {
     this.container = container;
-    this.promptEl = document.getElementById('interaction-prompt');
     installBitmapTextures();
     window.addEventListener('pointerdown', () => this.audio.unlock());
     window.addEventListener('keydown', () => this.audio.unlock());
@@ -206,9 +228,13 @@ export class Engine {
 
     // Input
     this.input = new InputManager(this.renderer.domElement);
+    this.input.onEscape = () => this.handleEscape();
     this.dialogue = new DialogueSystem(
-      () => this.input.setCaptureBlocked(true),
-      () => { if (!this.vocationMenu.chosen) this.input.setCaptureBlocked(false); },
+      () => { this.input.setCaptureBlocked(true); this.cancelIllegalHold(); this.updateWeaponHud(); },
+      () => {
+        if (!this.vocationMenu.chosen && !this.pauseOpen) this.input.setCaptureBlocked(false);
+        this.updateWeaponHud();
+      },
     );
     this.dialogue.onSelectSound = () => this.audio.play('ui_click');
     this.dialogue.onHoverSound = () => this.audio.play('ui_hover', { volume: 0.5 });
@@ -219,6 +245,7 @@ export class Engine {
     this.scene.add(this.player.yaw);
     this.createBowView();
     this.createRifleView();
+    this.createRevolverView();
 
     // Lights
     this.setupLights();
@@ -256,20 +283,52 @@ export class Engine {
     this.input.setCaptureBlocked(true);
     this.vocationMenu = new VocationMenu((v) => this.applyVocation(v));
     this.vocationMenu.onSelectSound = () => this.audio.play('ui_click');
+    this.economy.onMoneyChange = () => this.audio.play('money', { volume: 0.75, throttle: 0.12 });
+
+    // Minimal HUD refs & pause menu wiring
+    this.promptEl = document.getElementById('interaction-prompt');
+    this.weaponHudEl = document.getElementById('weapon-hud');
+    this.weaponHudAmmoEl = document.getElementById('weapon-hud-ammo');
+    this.weaponIconEl = document.getElementById('weapon-icon') as HTMLCanvasElement | null;
+    this.inventoryPanelEl = document.getElementById('inventory-panel');
+    this.infoDetailsEl = document.getElementById('info-details');
+    this.pauseMenuEl = document.getElementById('pause-menu');
+    this.pauseAudioBtn = document.getElementById('pause-audio') as HTMLButtonElement | null;
+    this.pauseSensInput = document.getElementById('pause-sens') as HTMLInputElement | null;
+    this.pauseSensValue = document.getElementById('pause-sens-value');
+    this.pauseAudioBtn?.addEventListener('click', () => {
+      const muted = this.audio.toggleMute();
+      this.syncPauseOptions();
+      if (!muted) this.audio.play('ui_click');
+    });
+    this.pauseSensInput?.addEventListener('input', () => {
+      this.input.sensitivity = Number(this.pauseSensInput?.value ?? 1);
+      this.syncPauseOptions();
+    });
+    document.getElementById('pause-inventory')?.addEventListener('click', () => {
+      this.closePauseMenu();
+      this.toggleInventoryPanel(true);
+    });
+    document.getElementById('pause-resume')?.addEventListener('click', () => this.closePauseMenu());
 
     // Initial UI
     this.inventory.render();
     this.weapons.render();
     this.economy.render();
-    this.updateTimeUi();
     this.applyTimeOfDayLighting();
     this.updateMinimap();
+    this.updateWeaponHud();
+    this.updateInfoDetails();
+    this.syncPauseOptions();
 
     this.resize();
     window.addEventListener('resize', this.resize);
     window.addEventListener('keydown', (e) => this.onMinigameKey(e));
     window.addEventListener('keydown', (e) => {
       if (this.dialogue.active && this.dialogue.handleKey(e.code)) e.preventDefault();
+    });
+    window.addEventListener('keyup', (e) => {
+      this.dialogue.handleKeyUp(e.code);
     });
     window.addEventListener('mousedown', (e) => this.onMinigameMouse(e));
     window.addEventListener('mousemove', (e) => this.onMinigameMouseMove(e));
@@ -342,6 +401,9 @@ export class Engine {
 
     this.inventory.render();
     this.weapons.render();
+    this.weaponDrawn = true;
+    this.updateWeaponHud();
+    this.updateInfoDetails();
     this.input.setCaptureBlocked(false);
     this.input.requestLock();
     this.promptText = null;
@@ -394,15 +456,23 @@ export class Engine {
     this.input.consumeBandanaPress();
     this.input.consumeVariantPress();
     this.input.consumeMutePress();
+    this.input.consumeInventoryPress();
+    this.input.consumeHolsterPress();
   }
 
   private update(dt: number): void {
+    // Esc pause menu freezes gameplay completely.
+    if (this.pauseOpen) {
+      this.drainTransientInput();
+      return;
+    }
+
     // Vocation menu and dialogue pause gameplay while keeping the world alive.
     if (!this.vocationMenu.chosen || this.dialogue.active) {
+      this.dialogue.update(dt);
       this.updateTime(dt);
       this.campfire.update(dt);
       this.wind.update(dt, this.player.position);
-      this.updateWindUi();
       this.drainTransientInput();
       return;
     }
@@ -413,7 +483,6 @@ export class Engine {
       this.updateTime(dt);
       this.campfire.update(dt);
       this.wind.update(dt, this.player.position);
-      this.updateWindUi();
       this.updateOdorSources(dt);
       this.updateBowView(dt);
       this.drainTransientInput();
@@ -421,7 +490,18 @@ export class Engine {
     }
 
     this.fireCooldown = Math.max(0, this.fireCooldown - dt);
+    const prevX = this.player.position.x;
+    const prevZ = this.player.position.z;
     this.player.update(dt, this.input, (x, z) => this.getTerrainHeight(x, z));
+    this.stepAccum += Math.hypot(this.player.position.x - prevX, this.player.position.z - prevZ);
+    const stride = this.mountedHorse ? (this.input.state.run ? 2.1 : 2.7) : (this.input.state.run ? 1.65 : 1.35);
+    if (this.stepAccum >= stride) {
+      this.stepAccum = 0;
+      this.audio.play(this.mountedHorse ? 'hoof' : 'footstep', {
+        rate: 0.9 + Math.random() * 0.2,
+        volume: this.mountedHorse ? 0.7 : 0.42,
+      });
+    }
     if (this.mountedHorse) {
       this.mountedHorse.position.copy(this.player.position);
       this.mountedHorse.group.position.y = this.getTerrainHeight(this.player.position.x, this.player.position.z);
@@ -432,7 +512,6 @@ export class Engine {
     this.town.resolveCollision(this.player.position, 0.45);
     this.updateTime(dt);
     this.wind.update(dt, this.player.position);
-    this.updateWindUi();
     this.updateOdorSources(dt);
     this.updateAnimals(dt);
     this.updateProjectiles(dt);
@@ -440,13 +519,20 @@ export class Engine {
     this.updateWestern(dt);
 
     const reloadMessage = this.weapons.updateReload(dt);
-    if (reloadMessage) this.showPickupLog(reloadMessage);
+    if (reloadMessage) {
+      this.audio.play('reload', { rate: 1.18, volume: 0.85 });
+      this.showPickupLog(reloadMessage);
+    }
 
+    this.updateIllegalHold(dt);
     this.handleWeaponInput();
     this.updateBowDraw(dt);
     this.updateBowView(dt);
     this.updateRifleView(dt);
+    this.updateRevolverView(dt);
     this.weapons.render(this.getAimStatus() ?? this.getWesternAimStatus());
+    this.updateWeaponHud();
+    this.updateInfoDetails();
     this.handleInteraction();
     this.updateInteractionPrompt();
     this.updateMinimap();
@@ -509,8 +595,7 @@ export class Engine {
   }
 
   private updateTimeUi(): void {
-    const el = document.getElementById('status-time');
-    if (el) el.textContent = this.formatTime();
+    // Time is shown inside the inventory panel (#info-details), not on the HUD.
   }
 
   private updateMinimap(): void {
@@ -648,10 +733,7 @@ export class Engine {
     ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
   }
 
-  private updateWindUi(): void {
-    const el = document.getElementById('status-wind');
-    if (!el) return;
-
+  private windLabel(): string {
     // Wind direction is where wind BLOWS TO. Show arrow relative to player facing.
     const wind = this.wind.getDirectionXZ();
     const windAngle = Math.atan2(wind.x, wind.y); // world angle
@@ -659,15 +741,11 @@ export class Engine {
     const arrows = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
     const idx = (Math.round(rel / (Math.PI / 4)) + 8) % 8;
     const arrow = arrows[idx];
-
     const pct = Math.round(this.wind.strength * 100);
     let label = 'Fraco';
     if (pct >= 70) label = 'Forte';
     else if (pct >= 40) label = 'Médio';
-
-    // Helpful hint: arrow shows where scent will travel
-    el.textContent = `Vento ${arrow} ${label} (${pct}%)`;
-    el.title = 'A seta mostra para onde o vento sopra (seu cheiro vai nessa direção).';
+    return `${arrow} ${label} (${pct}%)`;
   }
 
   private applyTimeOfDayLighting(): void {
@@ -1005,6 +1083,7 @@ export class Engine {
     }
     this.mountedHorse = horse;
     this.player.mounted = true;
+    this.audio.play('mount');
   }
 
   private dismountHorse(): void {
@@ -1017,6 +1096,7 @@ export class Engine {
     this.player.position.z = THREE.MathUtils.clamp(h.position.z + side.z, -122, 122);
     this.mountedHorse = null;
     this.player.mounted = false;
+    this.audio.play('mount', { rate: 1.25, volume: 0.8 });
     this.showPickupLog('Desmontou. O cavalo vai seguir você.');
   }
 
@@ -1033,13 +1113,15 @@ export class Engine {
         this.alarmActive = true;
         this.alarmTimer = 35;
         this.economy.triggerAlarm(!hidden);
+        this.audio.play('alarm');
       }
     }
   }
 
-  private onNpcShootPlayer(damage: number, from: THREE.Vector3): void {
+  private onNpcShootPlayer(damage: number, _from: THREE.Vector3): void {
+    this.audio.play('revolver', { volume: 0.45, rate: 0.88 + Math.random() * 0.2 });
     this.player.takeDamage(damage);
-    this.showPickupLog(`Tiro da lei! -${damage} vida (de ${Math.round(from.x)}, ${Math.round(from.z)}). [T] remédio`);
+    // No top-of-screen shooting notice: the HUD stays minimal.
     if (this.player.health <= 0) this.handlePlayerDeath();
   }
 
@@ -1166,11 +1248,15 @@ export class Engine {
     }
   }
 
-  private openDialogue(title: string, body: string, options: Array<{ key: string; label: string; disabled?: boolean; action: () => void }>): void {
+  private openDialogue(
+    title: string,
+    body: string,
+    options: Array<{ key: string; label: string; disabled?: boolean; danger?: boolean; action: () => void }>,
+  ): void {
     this.dialogue.open({
       title,
       body,
-      options: options.map((o) => ({ key: o.key, label: o.label, disabled: o.disabled })),
+      options: options.map((o) => ({ key: o.key, label: o.label, disabled: o.disabled, danger: o.danger })),
       onSelect: (i) => options[i]?.action(),
     });
   }
@@ -1186,7 +1272,7 @@ export class Engine {
         const amount = this.economy.withdraw(Math.min(this.economy.bankBalance, 100));
         this.dialogue.setBody(`Sacou $${amount}. Em mãos: $${this.economy.money} • No banco: $${this.economy.bankBalance}.`);
       } },
-      { key: 'rob', label: 'ASSALTAR O CAIXA (apontar arma)', action: () => {
+      { key: 'rob', label: 'ASSALTAR O CAIXA (apontar arma)', danger: true, action: () => {
         this.dialogue.close();
         this.startHoldup('bank_teller');
       } },
@@ -1196,7 +1282,7 @@ export class Engine {
 
   private openVaultDialogue(): void {
     this.openDialogue('BANCO — COFRE DE FERRO', 'O cofre reúne o dinheiro do condado e barras de ouro. Arrombar leva tempo e dispara o alarme.', [
-      { key: 'crack', label: 'ARROMBAR O COFRE (6s, alarme)', action: () => {
+      { key: 'crack', label: 'ARROMBAR O COFRE (6s, alarme)', danger: true, action: () => {
         this.dialogue.close();
         this.startHoldup('bank_vault');
       } },
@@ -1228,7 +1314,7 @@ export class Engine {
     const from = this.trade.settlements[caravan.from].name;
     const to = this.trade.settlements[caravan.to].name;
     const price = (item: TradeItemId, buying: boolean) => this.trade.caravanPrice(caravan, item, buying);
-    type Opt = { key: string; label: string; disabled?: boolean; action: () => void };
+    type Opt = { key: string; label: string; disabled?: boolean; danger?: boolean; action: () => void };
 
     const medPack = 1;
     const medCost = price('medicine', true) * medPack;
@@ -1260,7 +1346,7 @@ export class Engine {
         this.dialogue.setBody(`Vendeu ${ITEM_LABEL[bestSell].toLowerCase()} por $${pay}. Dinheiro: $${this.economy.money}.`);
       } });
     } else {
-      opts.push({ key: 'rob', label: 'ASSALTAR A CARAVANA (saque + crime)', action: () => {
+      opts.push({ key: 'rob', label: 'ASSALTAR A CARAVANA (saque + crime)', danger: true, action: () => {
         this.dialogue.close();
         const loot = 40 + Math.floor(Math.random() * 60);
         this.economy.addMoney(loot);
@@ -1281,7 +1367,7 @@ export class Engine {
     mode: 'buy' | 'sell',
     body: string,
   ): void {
-    type Opt = { key: string; label: string; disabled?: boolean; action: () => void };
+    type Opt = { key: string; label: string; disabled?: boolean; danger?: boolean; action: () => void };
     const opts: Opt[] = [];
     if (mode === 'buy') {
       const buyList: TradeItemId[] = ['medicine', 'bandana', 'round_revolver'];
@@ -1400,7 +1486,35 @@ export class Engine {
     ]);
   }
 
+  private updateIllegalHold(dt: number): void {
+    const h = this.illegalHold;
+    if (!h) return;
+    const horse = h.horse;
+    const dist = Math.hypot(this.player.position.x - horse.position.x, this.player.position.z - horse.position.z);
+    if (!this.input.state.interact || !this.input.state.pointerLocked || this.mountedHorse || dist > 3.2 || horse.dead) {
+      this.cancelIllegalHold();
+      return;
+    }
+    h.elapsed += dt;
+    const ratio = Math.min(1, h.elapsed / h.duration);
+    this.promptEl?.style.setProperty('--hold', `${Math.round(ratio * 100)}%`);
+    if (ratio < 1) return;
+
+    this.illegalHold = null;
+    this.promptEl?.style.removeProperty('--hold');
+    this.promptText = null;
+    this.mountHorse(horse);
+  }
+
+  private cancelIllegalHold(): void {
+    if (!this.illegalHold) return;
+    this.illegalHold = null;
+    this.promptEl?.style.removeProperty('--hold');
+    this.promptText = null;
+  }
+
   private handleInteraction(): void {
+    if (this.illegalHold) return;
     if (!this.input.consumeInteractPress()) return;
     if (!this.input.state.pointerLocked) return;
 
@@ -1430,10 +1544,18 @@ export class Engine {
       return;
     }
 
-    // Mount a nearby horse (wild, player-owned, or stolen)
+    // Mount a nearby horse (wild, player-owned, or stolen — theft requires holding E)
     const horse = this.getNearbyHorse(2.7);
     if (horse) {
-      this.mountHorse(horse);
+      if (horse.owner === 'town' || horse.owner === 'law') {
+        this.illegalHold = { horse, elapsed: 0, duration: 0.9 };
+        this.promptText = null;
+        this.promptEl?.classList.add('danger');
+        this.promptEl?.style.setProperty('--hold', '0%');
+        this.audio.play('ui_click', { volume: 0.5 });
+      } else {
+        this.mountHorse(horse);
+      }
       return;
     }
 
@@ -1504,42 +1626,53 @@ export class Engine {
   private handleWeaponInput(): void {
     if (this.input.consumeMutePress()) {
       const muted = this.audio.toggleMute();
-      const el = document.getElementById('status-audio');
-      if (el) el.textContent = muted ? 'SOM OFF' : 'SOM ON';
+      this.syncPauseOptions();
       this.showPickupLog(muted ? 'Som desligado. [P] reativar.' : 'Som ligado.');
       if (!muted) this.audio.play('ui_click');
     }
+    if (this.input.consumeInventoryPress()) {
+      this.toggleInventoryPanel();
+    }
+    if (this.input.consumeHolsterPress()) {
+      this.setWeaponDrawn(!this.weaponDrawn);
+    }
     if (this.input.consumeSlot1Press()) {
+      this.setWeaponDrawn(true);
       this.cancelBowDraw();
       this.weapons.equip('bow');
       this.audio.play('ui_click', { rate: 0.85 });
       this.showPickupLog('Equipou: Arco de caça (segure para puxar, solte para disparar).');
     }
     if (this.input.consumeSlot2Press()) {
+      this.setWeaponDrawn(true);
       this.cancelBowDraw();
       this.weapons.equip('rifle');
       this.audio.play('reload', { volume: 0.6 });
       this.showPickupLog(`Equipou: ${this.weapons.def.name}. [X] alterna variante.`);
     }
     if (this.input.consumeSlot3Press()) {
+      this.setWeaponDrawn(true);
       this.cancelBowDraw();
       this.weapons.equip('revolver');
       this.audio.play('reload', { volume: 0.6 });
       this.showPickupLog(`Equipou: ${this.weapons.def.name}. [X] alterna variante (duelo = disparo rápido).`);
     }
     if (this.input.consumeSlot4Press()) {
+      this.setWeaponDrawn(true);
       this.cancelBowDraw();
       this.weapons.equip('dagger');
       this.audio.play('dagger', { volume: 0.5 });
       this.showPickupLog('Equipou: Adaga (ataque silencioso corpo a corpo).');
     }
     if (this.input.consumeSlot5Press()) {
+      this.setWeaponDrawn(true);
       this.cancelBowDraw();
       this.weapons.equip('lasso');
       this.audio.play('lasso', { volume: 0.5 });
       this.showPickupLog('Equipou: Laço (captura NPCs para recompensa).');
     }
     if (this.input.consumeVariantPress()) {
+      this.setWeaponDrawn(true);
       this.cancelBowDraw();
       this.audio.play('reload', { volume: 0.75 });
       const msg = this.weapons.cycleVariant();
@@ -1569,16 +1702,19 @@ export class Engine {
       }
     }
     if (this.input.consumeAmmoPress()) {
+      this.setWeaponDrawn(true);
       this.cancelBowDraw();
       const message = this.weapons.selectNextAmmo();
       if (message) this.showPickupLog(message);
     }
 
     if (this.input.consumeReloadPress()) {
+      this.setWeaponDrawn(true);
       this.beginReload();
     }
 
     if (this.input.consumeCleanPress()) {
+      this.setWeaponDrawn(true);
       const nearWeaponTable = this.isNearCampInteractable('weapons');
       if (nearWeaponTable) {
         this.weapons.cleanCurrent(100);
@@ -1624,6 +1760,7 @@ export class Engine {
 
     const firePressed = this.input.consumeFirePress();
     const fireReleased = this.input.consumeFireRelease();
+    if (firePressed) this.setWeaponDrawn(true);
 
     if (this.weapons.base === 'rifle' || this.weapons.base === 'revolver') {
       if (firePressed) this.tryShootFirearm();
@@ -1656,12 +1793,14 @@ export class Engine {
     if (!this.input.state.pointerLocked) return;
     if (this.fireCooldown > 0 || this.weapons.isReloading) return;
     if (!this.weapons.canUse()) {
+      this.audio.play('error');
       this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
       return;
     }
     const ammo = this.weapons.consumeShot();
     if (!ammo) {
       const error = this.weapons.beginReload();
+      this.audio.play(error ? 'error' : 'reload', { volume: 0.7 });
       this.showPickupLog(error ?? `${this.weapons.def.name} vazio. Recarregando...`);
       return;
     }
@@ -1670,6 +1809,8 @@ export class Engine {
     this.fireCooldown = def.fireCooldown;
     this.rifleRecoil = 1;
     this.rifleFlashTimer = 0.07;
+    this.revolverRecoil = 1;
+    this.revolverFlashTimer = 0.07;
     this.audio.play(def.id as import('../systems/AudioSystem').SoundId, {
       rate: 0.96 + Math.random() * 0.08,
       throttle: 0.05,
@@ -1745,6 +1886,7 @@ export class Engine {
     const horse = pick(this.horses, def.range, 0.5, (h) => !h.dead);
     if (horse) {
       horse.takeDamage(def.damage);
+      this.audio.play(horse.dead ? 'kill' : 'hit');
       if (horse.dead) this.alertTownCrime('murder', true, 20);
       this.showPickupLog(`Adaga cravada no cavalo (-${def.damage} HP).`);
       return;
@@ -1753,6 +1895,7 @@ export class Engine {
     if (animal) {
       this.registerAnimalHit(animal, 'body', 0);
       animal.takeDamage(def.damage, this.player.position.clone());
+      this.audio.play(animal.isDead ? 'kill' : 'hit');
       this.showPickupLog(animal.isDead ? `Abateu: ${animal.def.name} com a adaga.` : `Acertou ${animal.def.name} com a adaga (-${def.damage} HP).`);
       return;
     }
@@ -1761,6 +1904,7 @@ export class Engine {
 
   private registerNpcHit(npc: Npc, damage: number): void {
     npc.takeDamage(damage);
+    this.audio.play(npc.dead ? 'kill' : 'hit');
     this.alertTownCrime(npc.dead ? 'murder' : 'assault', true, npc.dead ? 50 : 15);
     if (npc.dead) {
       this.economy.addInfamy(2);
@@ -1821,9 +1965,14 @@ export class Engine {
   private updateInteractionPrompt(): void {
     if (!this.promptEl) return;
     let text: string | null = null;
+    let danger = false;
 
-    if (this.holdup) {
-      text = 'ASSALTO EM ANDAMENTO — segure o clique esquerdo apontado para o alvo';
+    if (this.illegalHold) {
+      text = '[SEGURE E] ROUBAR E MONTAR CAVALO';
+      danger = true;
+    } else if (this.holdup) {
+      text = '[SEGURE CLIQUE] ASSALTO EM ANDAMENTO';
+      danger = true;
     } else if (this.mountedHorse) {
       text = '[G] Desmontar   [WASD] Cavalgar   [Shift] Galope';
     } else {
@@ -1837,11 +1986,14 @@ export class Engine {
       } else if (townIt && (!nearHorse || Math.hypot(this.player.position.x - townIt.position.x, this.player.position.z - townIt.position.z) < 2.4)) {
         text = townIt.label;
       } else if (nearHorse) {
-        text = nearHorse.role === 'wild'
-          ? '[E] Montar cavalo selvagem (vai corcovear)'
-          : nearHorse.owner === 'player'
-            ? '[E] Montar meu cavalo'
-            : '[E] Roubar e montar cavalo';
+        if (nearHorse.owner === 'town' || nearHorse.owner === 'law') {
+          text = '[SEGURE E] ROUBAR E MONTAR CAVALO';
+          danger = true;
+        } else {
+          text = nearHorse.role === 'wild'
+            ? '[E] Montar cavalo selvagem (vai corcovear)'
+            : '[E] Montar meu cavalo';
+        }
       } else if (nearNpc && !nearNpc.hostile) {
         text = `[E] Falar com ${nearNpc.name}`;
       } else if (this.isNearCart(2.8)) {
@@ -1882,6 +2034,9 @@ export class Engine {
       this.promptEl.textContent = text ?? '';
       this.promptEl.classList.toggle('visible', !!text);
     }
+    this.promptEl.classList.toggle('danger', danger && !!text);
+    if (!this.illegalHold && danger) this.promptEl.style.setProperty('--hold', '0%');
+    if (!danger) this.promptEl.style.removeProperty('--hold');
   }
 
   private isNearCampfire(): boolean {
@@ -2069,7 +2224,9 @@ export class Engine {
   private showMinigame(show: boolean): void {
     const el = document.getElementById('minigame');
     if (!el) return;
+    if (show) this.cancelIllegalHold();
     el.classList.toggle('hidden', !show);
+    this.updateWeaponHud();
   }
 
   private getMinigameCanvas(): HTMLCanvasElement | null {
@@ -2465,6 +2622,7 @@ export class Engine {
       const toEndX = b.x - px; const toEndY = b.y - py;
       if (dist < 0.05) {
         mg.incisionProgress = Math.min(1, mg.incisionProgress + dt * 0.28);
+        this.audio.play('minigame_cut', { rate: 0.95 + Math.random() * 0.15, throttle: 0.12, volume: 0.55 });
         mg.message = 'Bom corte... mantenha o traçado.';
         if (mg.incisionProgress >= 1) {
           mg.stageIndex = 1;
@@ -2474,6 +2632,7 @@ export class Engine {
       } else if (dist > 0.09 && mg.penaltyCooldown <= 0) {
         mg.quality = Math.max(1, mg.quality - 1);
         mg.penaltyCooldown = 0.8;
+        this.audio.play('error', { volume: 0.55 });
         mg.message = 'Você saiu da linha e rasgou a pele (-1 estrela).';
       }
       void toEndX; void toEndY;
@@ -2529,6 +2688,7 @@ export class Engine {
         }
       });
       mg.activePull = best;
+      if (best >= 0) this.audio.play('minigame_cut', { rate: 0.8, volume: 0.5 });
     }
 
     if (mg.stageIndex === 2) {
@@ -2537,6 +2697,7 @@ export class Engine {
         if (part.collected) continue;
         if (Math.abs(pos.x - part.x) < part.w / 2 && Math.abs(pos.y - part.y) < part.h / 2) {
           mg.dragPart = part;
+          this.audio.play('minigame_cut', { rate: 1.15, volume: 0.45 });
           break;
         }
       }
@@ -2744,7 +2905,7 @@ export class Engine {
 
   private updateBowView(dt: number): void {
     if (!this.bowView) return;
-    const isBow = this.weapons.base === 'bow';
+    const isBow = this.weaponDrawn && this.weapons.base === 'bow';
     this.bowView.visible = isBow;
 
     if (!isBow) return;
@@ -2882,7 +3043,7 @@ export class Engine {
 
   private updateRifleView(dt: number): void {
     if (!this.rifleView) return;
-    const isRifle = this.weapons.base === 'rifle';
+    const isRifle = this.weaponDrawn && this.weapons.base === 'rifle';
     this.rifleView.visible = isRifle;
     if (!isRifle) return;
 
@@ -2909,11 +3070,115 @@ export class Engine {
     this.rifleFlashView.visible = this.rifleFlashTimer > 0;
   }
 
+  /** Low-poly first-person revolver: barrel, frame, swinging cylinder, hammer, grip and hand. */
+  private createRevolverView(): void {
+    const g = new THREE.Group();
+    g.name = 'revolverView';
+
+    const steel = new THREE.MeshLambertMaterial({ color: 0x9a9a92, flatShading: true });
+    const steelDark = new THREE.MeshLambertMaterial({ color: 0x55554f, flatShading: true });
+    const brass = new THREE.MeshLambertMaterial({ color: 0xc49a56, flatShading: true });
+    const wood = new THREE.MeshLambertMaterial({ color: 0x744520, flatShading: true });
+    const sleeve = new THREE.MeshLambertMaterial({ color: 0x5e432c, flatShading: true });
+    const skin = new THREE.MeshLambertMaterial({ color: 0xc99c72, flatShading: true });
+
+    const add = (mesh: THREE.Mesh, x: number, y: number, z: number, parent: THREE.Object3D = g) => {
+      mesh.position.set(x, y, z);
+      parent.add(mesh);
+      return mesh;
+    };
+
+    // Barrel + top rib + front sight
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.048, 0.32), steel), 0, 0.025, -0.21);
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.016, 0.3), steelDark), 0, 0.056, -0.2);
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.022, 0.014), brass), 0, 0.07, -0.34);
+    // Ejector rod under the barrel
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.018, 0.2), steelDark), 0, -0.01, -0.2);
+
+    // Frame and top strap
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.08, 0.15), steel), 0, 0.0, -0.02);
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.018, 0.09), steelDark), 0, 0.06, -0.04);
+
+    // Swinging cylinder with six chamber rims
+    this.revolverCylinder = new THREE.Group();
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.086, 8), steelDark);
+    drum.rotation.x = Math.PI / 2;
+    this.revolverCylinder.add(drum);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const chamber = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.088, 6), brass);
+      chamber.rotation.x = Math.PI / 2;
+      chamber.position.set(Math.cos(a) * 0.028, Math.sin(a) * 0.028, 0);
+      this.revolverCylinder.add(chamber);
+    }
+    this.revolverCylinder.position.set(0, -0.004, -0.065);
+    g.add(this.revolverCylinder);
+
+    // Hammer and trigger guard
+    this.revolverHammer = add(new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.036, 0.026), steelDark), 0, 0.052, 0.055);
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.014, 0.075), steelDark), 0, -0.062, 0.0);
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.032, 0.014), steelDark), 0, -0.048, 0.036);
+
+    // Angled wooden grip
+    const grip = add(new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.14, 0.075), wood), 0, -0.115, 0.07);
+    grip.rotation.x = -0.35;
+    const gripCap = add(new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.018, 0.078), brass), 0, -0.18, 0.092);
+    gripCap.rotation.x = -0.35;
+
+    // Hand and sleeve holding the grip
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.082, 0.075, 0.1), skin), 0.005, -0.12, 0.09);
+    add(new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.11, 0.26), sleeve), 0.02, -0.17, 0.23);
+
+    // Muzzle flash
+    this.revolverFlashView = new THREE.Mesh(
+      new THREE.ConeGeometry(0.055, 0.15, 5),
+      new THREE.MeshBasicMaterial({ color: 0xffd27a }),
+    );
+    this.revolverFlashView.rotation.x = -Math.PI / 2;
+    this.revolverFlashView.position.set(0, 0.025, -0.43);
+    this.revolverFlashView.visible = false;
+    g.add(this.revolverFlashView);
+
+    this.camera.add(g);
+    this.revolverView = g;
+    this.revolverView.visible = false;
+  }
+
+  private updateRevolverView(dt: number): void {
+    if (!this.revolverView) return;
+    const show = this.weaponDrawn && this.weapons.base === 'revolver';
+    this.revolverView.visible = show;
+    if (!show) return;
+
+    const t = performance.now() * 0.001;
+    const moving = this.player.noiseRadius > 1.6;
+    const sway = moving ? 0.009 : 0.003;
+    const bob = moving ? 0.012 : 0.004;
+    this.revolverView.position.set(
+      0.25 + Math.sin(t * 1.8) * sway,
+      -0.23 + Math.sin(t * 2.4) * bob,
+      -0.6 + this.revolverRecoil * 0.11,
+    );
+    this.revolverView.rotation.set(-this.revolverRecoil * 0.28, -0.06, -0.03 + this.revolverRecoil * 0.06);
+
+    const reloading = this.weapons.reload && this.weapons.reload.weapon === 'revolver';
+    const reloadEase = reloading ? Math.sin(Math.PI * this.weapons.reloadProgress) : 0;
+    this.revolverCylinder.rotation.z = reloadEase * Math.PI * 2;
+    this.revolverCylinder.position.y = -0.004 - reloadEase * 0.12;
+    this.revolverHammer.position.z = 0.055 - this.revolverRecoil * 0.025;
+    this.revolverView.rotation.x -= reloadEase * 0.35;
+
+    this.revolverRecoil = Math.max(0, this.revolverRecoil - dt * 7);
+    this.revolverFlashTimer = Math.max(0, this.revolverFlashTimer - dt);
+    this.revolverFlashView.visible = this.revolverFlashTimer > 0;
+  }
+
   // ---------- Shooting / Bow ----------
 
   private startBowDraw(): void {
     if (!this.input.state.pointerLocked) return;
     if (this.weapons.isReloading) return;
+    this.setWeaponDrawn(true);
     if (!this.weapons.canUse()) {
       this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
       return;
@@ -3020,7 +3285,12 @@ export class Engine {
 
   private beginReload(): void {
     const error = this.weapons.beginReload();
-    if (error) this.showPickupLog(error);
+    if (error) {
+      this.audio.play('error');
+      this.showPickupLog(error);
+    } else {
+      this.audio.play('reload', { volume: 0.7 });
+    }
   }
 
   private emitShotNoise(radius: number): void {
@@ -3071,6 +3341,7 @@ export class Engine {
     const horse = this.findHorseByObject(hit.object);
     if (horse && !horse.dead) {
       horse.takeDamage(damage);
+      this.audio.play(horse.dead ? 'kill' : 'hit');
       if (horse.dead) this.alertTownCrime('murder', true, 20);
       this.showPickupLog(`Acertou o cavalo (-${damage} HP${horse.dead ? ', morreu' : ''}).`);
       return;
@@ -3081,6 +3352,7 @@ export class Engine {
       const finalDamage = this.computeAnimalDamage(damage, zone, 1);
       this.registerAnimalHit(animal, zone, ammo.peltPenalty);
       animal.takeDamage(finalDamage, this.player.position.clone());
+      this.audio.play(animal.isDead ? 'kill' : 'hit');
       const zoneLabel = this.getZoneLabel(zone);
       if (animal.isDead) {
         this.spawnOdorSource(animal.position.clone(), 'blood', 18, 90);
@@ -3180,9 +3452,11 @@ export class Engine {
         if (pHits.length > 0) {
           const npc = this.findNpcByObject(pHits[0].object);
           const horse = npc ? null : this.findHorseByObject(pHits[0].object);
+          this.audio.play('arrow_hit');
           if (npc) this.registerNpcHit(npc, p.damage);
           else if (horse) {
             horse.takeDamage(p.damage);
+            this.audio.play(horse.dead ? 'kill' : 'hit');
             if (horse.dead) this.alertTownCrime('murder', true, 20);
             this.showPickupLog(`Flecha acertou o cavalo (-${p.damage} HP).`);
           }
@@ -3218,6 +3492,8 @@ export class Engine {
         const finalDamage = this.computeAnimalDamage(p.damage, hitZone, p.drawPower);
         this.registerAnimalHit(hitAnimal, hitZone, p.peltPenalty);
         hitAnimal.takeDamage(finalDamage, this.player.position.clone());
+        this.audio.play('arrow_hit');
+        if (hitAnimal.isDead) this.audio.play('kill', { rate: 0.9 });
         const zoneLabel = this.getZoneLabel(hitZone);
         if (hitAnimal.isDead) {
           this.spawnOdorSource(hitAnimal.position.clone(), 'blood', 18, 90);
@@ -4191,14 +4467,105 @@ export class Engine {
 
   // ---------- UI ----------
 
+  private setWeaponDrawn(drawn: boolean): void {
+    this.weaponDrawn = drawn;
+    if (!drawn) {
+      this.cancelBowDraw();
+      this.weapons.cancelReload();
+    }
+    this.updateWeaponHud();
+  }
+
+  private updateWeaponHud(): void {
+    const show = this.weaponDrawn && this.vocationMenu.chosen && !this.pauseOpen &&
+      !this.dialogue.active && !this.minigame;
+    this.weaponHudEl?.classList.toggle('hidden', !show);
+    document.getElementById('crosshair')?.classList.toggle('hidden', !show);
+    if (!show) return;
+
+    if (this.weaponIconEl) drawWeaponIcon(this.weaponIconEl, this.weapons.base);
+    const status = this.getAimStatus() ?? this.getWesternAimStatus();
+    const ammo = this.weapons.hudAmmoText() + (status ? ` • ${status}` : '');
+    if (ammo !== this.lastWeaponHud) {
+      this.lastWeaponHud = ammo;
+      if (this.weaponHudAmmoEl) this.weaponHudAmmoEl.textContent = ammo;
+    }
+  }
+
+  private updateInfoDetails(): void {
+    if (!this.infoDetailsEl || !this.inventoryPanelEl || this.inventoryPanelEl.classList.contains('hidden')) return;
+    const wanted = this.economy.wantedLevel > 0
+      ? `<div class="wanted">${this.economy.wantedStars()} PROCURADO</div>` : '<div>NÃO PROCURADO</div>';
+    const lines = [
+      `<div>Dinheiro $${this.economy.money} • Banco $${this.economy.bankBalance}</div>`,
+      `<div>Recompensa $${this.economy.bounty} • Fama ${this.economy.fame} / Infâmia ${this.economy.infamy}</div>`,
+      wanted,
+      `<div>${this.formatTime()} • Vento ${this.windLabel()}</div>`,
+      `<div>Vida ${Math.round(this.player.health)}/${Math.round(this.player.maxHealth)}</div>`,
+      `<div>${this.bandanaOn ? 'Bandana: identidade oculta' : 'Bandana: fora'}</div>`,
+    ];
+    const html = lines.join('');
+    if (html !== this.lastInfoDetails) {
+      this.lastInfoDetails = html;
+      this.infoDetailsEl.innerHTML = html;
+    }
+  }
+
+  private toggleInventoryPanel(force?: boolean): void {
+    if (!this.inventoryPanelEl) return;
+    const open = force ?? this.inventoryPanelEl.classList.contains('hidden');
+    this.inventoryPanelEl.classList.toggle('hidden', !open);
+    this.inventory.render();
+    this.updateInfoDetails();
+    this.audio.play('ui_click', { volume: 0.5 });
+  }
+
+  private handleEscape(): void {
+    // Minigame handles Escape itself (InputManager listener runs first).
+    if (this.minigame) return;
+    if (this.dialogue.active) {
+      this.dialogue.close();
+      return;
+    }
+    if (!this.vocationMenu.chosen) return;
+    if (this.pauseOpen) this.closePauseMenu();
+    else this.openPauseMenu();
+  }
+
+  private openPauseMenu(): void {
+    this.pauseOpen = true;
+    this.input.setCaptureBlocked(true);
+    this.cancelIllegalHold();
+    this.pauseMenuEl?.classList.remove('hidden');
+    this.syncPauseOptions();
+    this.updateWeaponHud();
+    this.audio.play('ui_click', { volume: 0.6 });
+  }
+
+  private closePauseMenu(): void {
+    if (!this.pauseOpen) return;
+    this.pauseOpen = false;
+    this.pauseMenuEl?.classList.add('hidden');
+    this.input.setCaptureBlocked(false);
+    this.input.requestLock();
+    this.updateWeaponHud();
+    this.audio.play('ui_click', { volume: 0.6 });
+  }
+
+  private syncPauseOptions(): void {
+    if (this.pauseAudioBtn) this.pauseAudioBtn.textContent = this.audio.muted ? 'SOM OFF' : 'SOM ON';
+    if (this.pauseSensInput) this.pauseSensInput.value = String(this.input.sensitivity);
+    if (this.pauseSensValue) this.pauseSensValue.textContent = this.input.sensitivity.toFixed(1);
+  }
+
   private showPickupLog(message: string): void {
     const el = document.getElementById('pickup-log');
     if (!el) return;
     const line = document.createElement('div');
     line.textContent = message;
     el.prepend(line);
-    // keep last 5
-    while (el.children.length > 5) {
+    // keep last 3
+    while (el.children.length > 3) {
       el.removeChild(el.lastChild as Node);
     }
     setTimeout(() => {

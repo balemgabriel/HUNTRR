@@ -17,6 +17,11 @@ export interface InputState {
 }
 
 export class InputManager {
+  /** Mouse look multiplier, adjustable from the pause menu. */
+  sensitivity = 1;
+  /** Intercept Escape so the engine can prioritize dialogue / pause menu. */
+  onEscape?: () => void;
+
   readonly state: InputState = {
     forward: false,
     backward: false,
@@ -46,6 +51,8 @@ export class InputManager {
   private bandanaPressed = false;
   private variantPressed = false;
   private mutePressed = false;
+  private inventoryPressed = false;
+  private holsterPressed = false;
   private firePressed = false;
   private fireReleased = false;
   private campfirePressed = false;
@@ -249,6 +256,18 @@ export class InputManager {
     return v;
   }
 
+  consumeInventoryPress(): boolean {
+    const v = this.inventoryPressed;
+    this.inventoryPressed = false;
+    return v;
+  }
+
+  consumeHolsterPress(): boolean {
+    const v = this.holsterPressed;
+    this.holsterPressed = false;
+    return v;
+  }
+
   consumeFirePress(): boolean {
     const v = this.firePressed;
     this.firePressed = false;
@@ -302,17 +321,13 @@ export class InputManager {
   };
 
   private syncHint(): void {
-    const hint = document.getElementById('hint');
-    if (!hint) return;
-    hint.textContent = this.state.pointerLocked
-      ? 'WASD mover - Shift correr - E interagir/montar - G soltar/desmontar - H carruagem - F fogueira - B isca - 1..5 armas - X variante - Q munição - R recarregar - C limpar - T remédio - M bandana - P som - Tab/Esc mouse'
-      : 'Clique no jogo para olhar - WASD mover - E interagir/montar - H carruagem - 1..5 armas - X variante - T remédio - M bandana - P som - Tab trava/libera mouse';
+    // Controls now live in the Esc menu; the HUD stays minimal.
   }
 
   private onMouseMove = (e: MouseEvent): void => {
     if (!this.isCaptured()) return;
-    this.state.lookDeltaX += e.movementX;
-    this.state.lookDeltaY += e.movementY;
+    this.state.lookDeltaX += e.movementX * this.sensitivity;
+    this.state.lookDeltaY += e.movementY * this.sensitivity;
   };
 
   private onMouseDown = (e: MouseEvent): void => {
@@ -345,6 +360,7 @@ export class InputManager {
       code === 'KeyE' || code === 'KeyR' || code === 'KeyF' || code === 'KeyV' || code === 'KeyB' || code === 'KeyG' ||
       code === 'KeyQ' || code === 'KeyC' || code === 'KeyH' || code === 'KeyT' ||
       code === 'KeyM' || code === 'KeyX' || code === 'KeyP' ||
+      code === 'KeyI' || code === 'KeyV' ||
       code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4' || code === 'Digit5' ||
       code === 'Tab' || code === 'Space'
     );
@@ -361,8 +377,13 @@ export class InputManager {
       return;
     }
 
-    // Fallback: explicit unlock on Escape (browser usually handles this, but be explicit)
     if (e.code === 'Escape') {
+      if (!e.repeat && this.onEscape) {
+        e.preventDefault();
+        this.onEscape();
+        return;
+      }
+      // Fallback: explicit unlock on Escape (browser usually handles this, but be explicit)
       if (document.pointerLockElement === this.canvas) {
         document.exitPointerLock();
       }
@@ -387,6 +408,8 @@ export class InputManager {
     if (e.code === 'KeyM') this.bandanaPressed = true;
     if (e.code === 'KeyX') this.variantPressed = true;
     if (e.code === 'KeyP') this.mutePressed = true;
+    if (e.code === 'KeyI') this.inventoryPressed = true;
+    if (e.code === 'KeyV') this.holsterPressed = true;
     if (e.code === 'KeyF') this.campfirePressed = true;
     if (e.code === 'KeyB') this.baitPressed = true;
     if (e.code === 'KeyG') this.dropPressed = true;
