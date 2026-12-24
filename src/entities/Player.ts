@@ -6,9 +6,12 @@ export type Posture = 'standing' | 'crouching';
 export interface PlayerConfig {
   eyeHeight: number;
   crouchEyeHeight: number;
+  mountEyeHeight: number;
   walkSpeed: number;
   runSpeed: number;
   crouchSpeed: number;
+  mountWalkSpeed: number;
+  mountRunSpeed: number;
   mouseSensitivity: number;
   gravity: number;
 }
@@ -16,9 +19,12 @@ export interface PlayerConfig {
 const DEFAULT_CONFIG: PlayerConfig = {
   eyeHeight: 1.7,
   crouchEyeHeight: 1.05,
+  mountEyeHeight: 2.35,
   walkSpeed: 4.2,
   runSpeed: 7.2,
   crouchSpeed: 2.1,
+  mountWalkSpeed: 9.0,
+  mountRunSpeed: 15.0,
   mouseSensitivity: 0.002,
   gravity: 20,
 };
@@ -35,6 +41,10 @@ export class Player {
   carrySpeedMultiplier = 1;
   /** Whether current load prevents running. */
   carryBlocksRun = false;
+  /** Mounted on a horse. */
+  mounted = false;
+  health = 100;
+  readonly maxHealth = 100;
 
   private readonly config: PlayerConfig;
   private readonly velocity = new THREE.Vector3();
@@ -77,6 +87,24 @@ export class Player {
     this.updateLook(input);
     this.updateMovement(dt, input, getGroundHeight);
     this.updatePostureUi();
+    this.updateHealthUi();
+  }
+
+  takeDamage(amount: number): void {
+    this.health = Math.max(0, this.health - amount);
+    this.updateHealthUi();
+  }
+
+  heal(amount: number): void {
+    this.health = Math.min(this.maxHealth, this.health + amount);
+    this.updateHealthUi();
+  }
+
+  private updateHealthUi(): void {
+    const el = document.getElementById('status-health');
+    if (!el) return;
+    const text = `VIDA ${Math.round(this.health)}`;
+    if (el.textContent !== text) el.textContent = text;
   }
 
   private updateLook(input: InputManager): void {
@@ -98,12 +126,16 @@ export class Player {
     const { state } = input;
 
     // Determine posture
-    this.posture = state.crouch ? 'crouching' : 'standing';
+    this.posture = !this.mounted && state.crouch ? 'crouching' : 'standing';
 
     // Speed & noise radius per GDD
     let speed = this.config.walkSpeed;
     this.noiseRadius = 15; // andando
-    if (this.posture === 'crouching') {
+    if (this.mounted) {
+      const moving = state.forward || state.backward || state.left || state.right;
+      speed = state.run && moving ? this.config.mountRunSpeed : this.config.mountWalkSpeed;
+      this.noiseRadius = !moving ? 4 : state.run ? 60 : 28;
+    } else if (this.posture === 'crouching') {
       speed = this.config.crouchSpeed;
       this.noiseRadius = 3;
     } else if (state.run && !this.carryBlocksRun && (state.forward || state.backward || state.left || state.right)) {
@@ -112,7 +144,7 @@ export class Player {
     } else if (!state.forward && !state.backward && !state.left && !state.right) {
       this.noiseRadius = 1.5; // parado
     }
-    speed *= this.carrySpeedMultiplier;
+    speed *= this.mounted ? 1 : this.carrySpeedMultiplier;
 
     // Direction
     const moveX = (state.right ? 1 : 0) - (state.left ? 1 : 0);
@@ -139,7 +171,10 @@ export class Player {
 
     // Ground follow + gravity
     const ground = getGroundHeight(this.yaw.position.x, this.yaw.position.z);
-    const targetEye = ground + (this.posture === 'crouching' ? this.config.crouchEyeHeight : this.config.eyeHeight);
+    const eyeOffset = this.mounted
+      ? this.config.mountEyeHeight
+      : this.posture === 'crouching' ? this.config.crouchEyeHeight : this.config.eyeHeight;
+    const targetEye = ground + eyeOffset;
 
     // Smooth vertical adjustment (crouch transition) + snap to ground
     const currentY = this.yaw.position.y;
@@ -166,7 +201,7 @@ export class Player {
     const moving = moveX !== 0 || moveZ !== 0;
     const bobTarget = moving ? 1 : 0;
     this.bobAmount += (bobTarget - this.bobAmount) * (1 - Math.exp(-6 * dt));
-    const bobSpeed = this.posture === 'crouching' ? 5 : state.run ? 9 : 6.5;
+    const bobSpeed = this.mounted ? (state.run ? 11 : 7.5) : this.posture === 'crouching' ? 5 : state.run ? 9 : 6.5;
     if (this.bobAmount > 0.001) {
       this.bobTime += dt * bobSpeed;
     }
@@ -178,8 +213,9 @@ export class Player {
   private updatePostureUi(): void {
     const el = document.getElementById('status-posture');
     if (!el) return;
-    const label =
-      this.posture === 'crouching' ? 'AGACHADO' : this.noiseRadius >= 40 ? 'CORRENDO' : 'EM PE';
+    const label = this.mounted
+      ? (this.noiseRadius >= 50 ? 'GALOPE' : 'MONTADO')
+      : this.posture === 'crouching' ? 'AGACHADO' : this.noiseRadius >= 40 ? 'CORRENDO' : 'EM PE';
     if (el.textContent !== label) el.textContent = label;
   }
 }

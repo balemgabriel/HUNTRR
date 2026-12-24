@@ -12,6 +12,20 @@ import { Inventory } from '../systems/Inventory';
 import { AMMO_DEFS, WeaponSystem, type AmmoDef } from '../systems/WeaponSystem';
 import { createRetroPostProcessShader } from '../shaders/RetroPostProcess';
 import { WindSystem } from '../systems/WindSystem';
+import { EconomySystem } from '../systems/EconomySystem';
+import { DialogueSystem } from '../systems/DialogueSystem';
+import { VocationMenu, VOCATIONS, type Vocation, type VocationConfig } from '../systems/VocationMenu';
+import { TradeSystem, ITEM_LABEL, TRADE_PACK, type TradeCaravan, type TradeItemId } from '../systems/TradeSystem';
+import { Town } from '../entities/Town';
+import { Horse } from '../entities/Horse';
+import { Npc, type NpcRole } from '../entities/Npc';
+import { AudioSystem } from '../systems/AudioSystem';
+import { installBitmapTextures } from '../systems/BitmapTextures';
+
+const TOWN_CENTER_X = 62;
+const TOWN_CENTER_Z = -52;
+const TOWN_RADIUS = 26;
+const TOWN_HEIGHT = 1.2;
 
 interface Projectile {
   mesh: THREE.Mesh;
@@ -86,6 +100,25 @@ export class Engine {
   private readonly firewoodPickups: Array<{ mesh: THREE.Group; position: THREE.Vector3; collected: boolean }> = [];
   private nextPlantId = 1;
 
+  // Western / Vocation systems
+  readonly audio = new AudioSystem();
+  readonly economy = new EconomySystem();
+  readonly trade: TradeSystem;
+  readonly dialogue: DialogueSystem;
+  readonly vocationMenu: VocationMenu;
+  vocation: Vocation = 'hunter';
+  private town!: Town;
+  private readonly horses: Horse[] = [];
+  private readonly npcs: Npc[] = [];
+  private mountedHorse: Horse | null = null;
+  private holdup: { target: 'bank_teller' | 'bank_vault'; progress: number; duration: number } | null = null;
+  private alarmActive = false;
+  private alarmTimer = 0;
+  private lawSeeingPlayer = false;
+  private bountyTarget: Npc | null = null;
+  private fireCooldown = 0;
+  private bandanaOn = false;
+
   // Time
   private timeOfDay = 9.5; // 09:30 (dia)
   private readonly dayLengthMinutes = 24; // real minutes for a full day (slow passage). Sleep jumps.
@@ -143,6 +176,9 @@ export class Engine {
   constructor(container: HTMLElement) {
     this.container = container;
     this.promptEl = document.getElementById('interaction-prompt');
+    installBitmapTextures();
+    window.addEventListener('pointerdown', () => this.audio.unlock());
+    window.addEventListener('keydown', () => this.audio.unlock());
 
     // Scene
     this.scene = new THREE.Scene();
@@ -170,6 +206,12 @@ export class Engine {
 
     // Input
     this.input = new InputManager(this.renderer.domElement);
+    this.dialogue = new DialogueSystem(
+      () => this.input.setCaptureBlocked(true),
+      () => { if (!this.vocationMenu.chosen) this.input.setCaptureBlocked(false); },
+    );
+    this.dialogue.onSelectSound = () => this.audio.play('ui_click');
+    this.dialogue.onHoverSound = () => this.audio.play('ui_hover', { volume: 0.5 });
 
     // Player
     this.player = new Player(this.camera);
@@ -191,13 +233,17 @@ export class Engine {
     this.createLandmarks();
     this.createCamp();
     this.createCart();
+    this.town = new Town((x, z) => this.getTerrainHeight(x, z));
+    this.scene.add(this.town.group);
+    this.trade = new TradeSystem((x, z) => this.getTerrainHeight(x, z), () => ({
+      fame: this.economy.fame,
+      infamy: this.economy.infamy,
+    }));
+    this.scene.add(this.trade.group);
+    for (const caravan of this.trade.caravans) this.scene.add(caravan.group);
     this.wind = new WindSystem(this.scene);
     this.spawnAnimals();
-
-    // Place player near camp
-    const startX = -2;
-    const startZ = 10;
-    this.player.position.set(startX, this.getTerrainHeight(startX, startZ) + 1.7, startZ);
+    this.spawnTownInhabitants();
 
     // Post-processing
     const renderPass = new RenderPass(this.scene, this.camera);
@@ -206,34 +252,107 @@ export class Engine {
     this.composer.addPass(renderPass);
     this.composer.addPass(this.retroPass);
 
-    // Initial field kit: enough variety to experiment with ammo right away.
-    this.inventory.add('arrow_wood', 18);
-    this.inventory.add('arrow_broad', 6);
-    this.inventory.add('arrow_light', 10);
-    this.inventory.add('round_standard', 30);
-    this.inventory.add('round_soft', 10);
-    this.inventory.add('round_fmj', 12);
-
-    // Start ready to hunt: one arrow nocked and a full magazine.
-    this.inventory.remove('arrow_wood', 1);
-    this.weapons.loadedAmmo.bow = 'arrow_wood';
-    this.inventory.remove('round_standard', 5);
-    this.weapons.loadedAmmo.rifle = 'round_standard';
-    this.weapons.magazine = 5;
+    // Vocation selection gates gameplay until chosen.
+    this.input.setCaptureBlocked(true);
+    this.vocationMenu = new VocationMenu((v) => this.applyVocation(v));
+    this.vocationMenu.onSelectSound = () => this.audio.play('ui_click');
 
     // Initial UI
     this.inventory.render();
     this.weapons.render();
+    this.economy.render();
     this.updateTimeUi();
     this.applyTimeOfDayLighting();
-    this.showPickupLog('Acampamento montado. Escolha sua arma na mesa. (1 arco / 2 rifle)');
+    this.updateMinimap();
 
     this.resize();
     window.addEventListener('resize', this.resize);
     window.addEventListener('keydown', (e) => this.onMinigameKey(e));
+    window.addEventListener('keydown', (e) => {
+      if (this.dialogue.active && this.dialogue.handleKey(e.code)) e.preventDefault();
+    });
     window.addEventListener('mousedown', (e) => this.onMinigameMouse(e));
     window.addEventListener('mousemove', (e) => this.onMinigameMouseMove(e));
     window.addEventListener('mouseup', (e) => this.onMinigameMouseUp(e));
+  }
+
+  private applyVocation(v: Vocation): void {
+    this.vocation = v;
+    const cfg: VocationConfig = VOCATIONS[v];
+
+    // Spawn
+    const sx = cfg.spawn.x;
+    const sz = cfg.spawn.z;
+    this.player.position.set(sx, this.getTerrainHeight(sx, sz) + 1.7, sz);
+
+    // Money & kit
+    this.economy.money = cfg.money;
+    this.economy.render();
+    for (const item of cfg.items) this.inventory.add(item.id, item.amount);
+    for (const weapon of cfg.weapons) {
+      if (weapon !== this.weapons.current) this.weapons.equip(weapon);
+    }
+    if (cfg.preload.bow) {
+      this.inventory.remove('arrow_wood', 1);
+      this.weapons.loadedAmmo.bow = 'arrow_wood';
+    }
+    if (cfg.preload.rifle) {
+      this.inventory.remove('round_standard', cfg.preload.rifle);
+      this.weapons.loadedAmmo.rifle = 'round_standard';
+      this.weapons.magazine = cfg.preload.rifle;
+    }
+    if (cfg.preload.revolver) {
+      this.inventory.remove('round_revolver', cfg.preload.revolver);
+      this.weapons.loadedAmmo.revolver = 'round_revolver';
+      this.weapons.revolverMagazine = cfg.preload.revolver;
+    }
+    this.weapons.equip(cfg.equipped);
+
+    // Cart placement
+    const cartX = cfg.cart ? sx - 3.2 : -6.5;
+    const cartZ = cfg.cart ? sz + 1.2 : 10.5;
+    this.cart.group.position.set(cartX, this.getTerrainHeight(cartX, cartZ), cartZ);
+    this.cart.group.rotation.y = cfg.cart ? 0.4 : Math.PI * 0.15;
+    this.cart.attached = false;
+
+    // Horse for trader / bounty hunter
+    if (cfg.horse) {
+      const hx = sx + 3.0;
+      const hz = sz - 1.5;
+      const horse = new Horse('player', new THREE.Vector3(hx, this.getTerrainHeight(hx, hz), hz),
+        (x, z) => this.getTerrainHeight(x, z), { saddle: true });
+      horse.owner = 'player';
+      this.horses.push(horse);
+      this.scene.add(horse.group);
+    }
+
+    // Bounty hunter gets a marked outlaw near the town outskirts
+    if (cfg.outlawNearby) {
+      const ox = 38;
+      const oz = -34;
+      const outlaw = new Npc('lawman', 'Fora-da-lei: Ramon "Cobra"', new THREE.Vector3(ox, this.getTerrainHeight(ox, oz), oz),
+        (x, z) => this.getTerrainHeight(x, z), 991);
+      outlaw.bountyValue = 75;
+      outlaw.hostile = true;
+      outlaw.state = 'COMBAT';
+      this.npcs.push(outlaw);
+      this.scene.add(outlaw.group);
+      this.bountyTarget = outlaw;
+    }
+
+    this.inventory.render();
+    this.weapons.render();
+    this.input.setCaptureBlocked(false);
+    this.input.requestLock();
+    this.promptText = null;
+    this.updateInteractionPrompt();
+    this.updateMinimap();
+    const intro: Record<Vocation, string> = {
+      bounty_hunter: 'Bounty Hunter: procure o fora-da-lei Cobra ao nordeste do povoado. [3] revólver [4] adaga [5] laço.',
+      hunter: 'Caçador: seu acampamento está na floresta, longe da cidade. [1] arco [2] rifle.',
+      trader: 'Trader: carroça e cavalo prontos. Negocie com a cidade ou tente a sorte no banco.',
+    };
+    this.showPickupLog(intro[v]);
   }
 
   start(): void {
@@ -255,7 +374,39 @@ export class Engine {
     }
   }
 
+  private drainTransientInput(): void {
+    this.input.consumeFirePress();
+    this.input.consumeFireRelease();
+    this.input.consumeInteractPress();
+    this.input.consumeReloadPress();
+    this.input.consumeAmmoPress();
+    this.input.consumeCleanPress();
+    this.input.consumeSlot1Press();
+    this.input.consumeSlot2Press();
+    this.input.consumeSlot3Press();
+    this.input.consumeSlot4Press();
+    this.input.consumeSlot5Press();
+    this.input.consumeMedicinePress();
+    this.input.consumeCampfirePress();
+    this.input.consumeBaitPress();
+    this.input.consumeDropPress();
+    this.input.consumeCartPress();
+    this.input.consumeBandanaPress();
+    this.input.consumeVariantPress();
+    this.input.consumeMutePress();
+  }
+
   private update(dt: number): void {
+    // Vocation menu and dialogue pause gameplay while keeping the world alive.
+    if (!this.vocationMenu.chosen || this.dialogue.active) {
+      this.updateTime(dt);
+      this.campfire.update(dt);
+      this.wind.update(dt, this.player.position);
+      this.updateWindUi();
+      this.drainTransientInput();
+      return;
+    }
+
     if (this.minigame) {
       this.updateMinigame(dt);
       // keep world ambiance a bit
@@ -265,16 +416,20 @@ export class Engine {
       this.updateWindUi();
       this.updateOdorSources(dt);
       this.updateBowView(dt);
-      // drain input so clicks/presses don't leak into gameplay
-      this.input.consumeFirePress();
-      this.input.consumeFireRelease();
-      this.input.consumeInteractPress();
+      this.drainTransientInput();
       return;
     }
 
+    this.fireCooldown = Math.max(0, this.fireCooldown - dt);
     this.player.update(dt, this.input, (x, z) => this.getTerrainHeight(x, z));
+    if (this.mountedHorse) {
+      this.mountedHorse.position.copy(this.player.position);
+      this.mountedHorse.group.position.y = this.getTerrainHeight(this.player.position.x, this.player.position.z);
+      this.mountedHorse.group.rotation.y = this.player.yaw.rotation.y;
+    }
     this.applyShotNoise(dt);
     this.confinePlayerToWorld();
+    this.town.resolveCollision(this.player.position, 0.45);
     this.updateTime(dt);
     this.wind.update(dt, this.player.position);
     this.updateWindUi();
@@ -282,6 +437,7 @@ export class Engine {
     this.updateAnimals(dt);
     this.updateProjectiles(dt);
     this.updateCart(dt);
+    this.updateWestern(dt);
 
     const reloadMessage = this.weapons.updateReload(dt);
     if (reloadMessage) this.showPickupLog(reloadMessage);
@@ -290,7 +446,7 @@ export class Engine {
     this.updateBowDraw(dt);
     this.updateBowView(dt);
     this.updateRifleView(dt);
-    this.weapons.render(this.getAimStatus());
+    this.weapons.render(this.getAimStatus() ?? this.getWesternAimStatus());
     this.handleInteraction();
     this.updateInteractionPrompt();
     this.updateMinimap();
@@ -422,6 +578,50 @@ export class Engine {
     for (const animal of this.animals) {
       const p = animal.group.position;
       dot(p.x, p.z, animal.isDead ? 2.5 : 3, animal.isDead ? '#9a8a7a' : animal.state === 'FLEEING' ? '#e06b5a' : '#9fd27a', true);
+    }
+
+    // Town markers (buildings) and outlaw/wanted lawmen
+    for (const marker of this.town.markers) {
+      const [mx, my] = toMap(marker.x, marker.z);
+      if (mx >= 0 && mx <= W && my >= 0 && my <= H) {
+        ctx.fillStyle = marker.color;
+        ctx.fillRect(mx - 4, my - 4, 8, 8);
+        ctx.fillStyle = '#16120c';
+        ctx.font = 'bold 8px Courier New';
+        ctx.fillText(marker.label, mx - 2.5, my + 3);
+      }
+    }
+    for (const n of this.npcs) {
+      if (n.dead) continue;
+      if (n.hostile || n.bountyValue > 0) dot(n.position.x, n.position.z, 2.5, n.bountyValue > 0 ? '#e06b5a' : '#d98c7c');
+    }
+    for (const h of this.horses) {
+      if (!h.dead && h.owner === 'player') dot(h.position.x, h.position.z, 2.5, '#c9a86a', true);
+    }
+
+    // Fort Mesa outpost + traveling caravans
+    const fort = this.trade.settlements.fort_mesa;
+    const [fx, fy] = toMap(fort.x, fort.z);
+    if (fx >= 0 && fx <= W && fy >= 0 && fy <= H) {
+      ctx.fillStyle = '#d6c39a';
+      ctx.fillRect(fx - 4, fy - 4, 8, 8);
+      ctx.fillStyle = '#16120c';
+      ctx.font = 'bold 8px Courier New';
+      ctx.fillText('F', fx - 2.5, fy + 3);
+    }
+    for (const c of this.trade.caravans) {
+      dot(c.group.position.x, c.group.position.z, 3, '#f0d488', true);
+    }
+
+    // Edge arrow toward town when it is off the minimap
+    const [tx, ty] = toMap(TOWN_CENTER_X, TOWN_CENTER_Z);
+    if (tx < 0 || tx > W || ty < 0 || ty > H) {
+      const ang = Math.atan2(ty - cy, tx - cx);
+      const ex = cx + Math.cos(ang) * (W / 2 - 10);
+      const ey = cy + Math.sin(ang) * (H / 2 - 10);
+      ctx.fillStyle = '#e8b35c';
+      ctx.font = 'bold 9px Courier New';
+      ctx.fillText('CIDADE', Math.max(2, Math.min(W - 40, ex - 18)), Math.max(10, Math.min(H - 4, ey)));
     }
 
     // Player arrow (facing direction)
@@ -703,9 +903,546 @@ export class Engine {
     this.scene.add(this.campfire.light);
   }
 
+  // ---------- Western world: NPCs, horses, law, economy ----------
+
+  private spawnTownInhabitants(): void {
+    const s = this.town.spawns;
+    const addNpc = (role: NpcRole, name: string, pos: THREE.Vector3, seed?: number): Npc => {
+      const npc = new Npc(role, name, pos, (x, z) => this.getTerrainHeight(x, z), seed);
+      this.npcs.push(npc);
+      this.scene.add(npc.group);
+      return npc;
+    };
+    addNpc('teller', 'Caixa do banco', s.teller);
+    addNpc('guard', 'Guarda do cofre', s.guard);
+    addNpc('sheriff', 'Xerife Horace', s.sheriff);
+    addNpc('bartender', 'Barman Jake', s.bartender);
+    addNpc('merchant', 'Mercador Amos', s.merchant);
+    addNpc('stablehand', 'Cavaleiro Sam', s.stablehand);
+    s.townsfolk.forEach((p, i) => addNpc('townsperson', ['Fazendeiro', 'Violeta', 'Vaqueiro', 'Dona Clara'][i] ?? 'Cidadão', p));
+    s.lawmen.forEach((p, i) => addNpc('lawman', `Delegado ${i + 1}`, p));
+
+    s.horses.forEach((p, i) => {
+      const horse = new Horse(i >= 3 ? 'law' : 'town', p, (x, z) => this.getTerrainHeight(x, z), { saddle: true, seed: 100 + i });
+      this.horses.push(horse);
+      this.scene.add(horse.group);
+    });
+
+    // Wild horses in the wilderness
+    const wildSpots: Array<[number, number]> = [[-42, 38], [24, 44], [-55, -38], [38, 12]];
+    wildSpots.forEach(([x, z], i) => {
+      const horse = new Horse('wild', new THREE.Vector3(x, this.getTerrainHeight(x, z), z),
+        (gx, gz) => this.getTerrainHeight(gx, gz), { saddle: false, seed: 300 + i });
+      this.horses.push(horse);
+      this.scene.add(horse.group);
+    });
+  }
+
+  private hasLineOfSight(from: THREE.Vector3, to: THREE.Vector3): boolean {
+    const dx = to.x - from.x;
+    const dz = to.z - from.z;
+    for (const c of this.town.colliders) {
+      let tMin = 0;
+      let tMax = 1;
+      for (const axis of ['x', 'z'] as const) {
+        const d = axis === 'x' ? dx : dz;
+        const o = axis === 'x' ? from.x : from.z;
+        const lo = axis === 'x' ? c.minX : c.minZ;
+        const hi = axis === 'x' ? c.maxX : c.maxZ;
+        if (Math.abs(d) < 1e-6) {
+          if (o < lo || o > hi) { tMin = 2; break; }
+        } else {
+          let t1 = (lo - o) / d;
+          let t2 = (hi - o) / d;
+          if (t1 > t2) [t1, t2] = [t2, t1];
+          tMin = Math.max(tMin, t1);
+          tMax = Math.min(tMax, t2);
+          if (tMin > tMax) break;
+        }
+      }
+      if (tMin <= tMax && tMax >= 0 && tMin <= 1) return false;
+    }
+    return true;
+  }
+
+  private getNearbyHorse(radius = 2.7): Horse | null {
+    let best: Horse | null = null;
+    let bestDist = radius;
+    for (const h of this.horses) {
+      if (h.dead || h.mounted) continue;
+      const dist = Math.hypot(this.player.position.x - h.position.x, this.player.position.z - h.position.z);
+      if (dist < bestDist) { best = h; bestDist = dist; }
+    }
+    return best;
+  }
+
+  private getNearbyNpc(radius = 2.8): Npc | null {
+    let best: Npc | null = null;
+    let bestDist = radius;
+    for (const n of this.npcs) {
+      if (n.dead || n.tiedUp) continue;
+      const dist = Math.hypot(this.player.position.x - n.position.x, this.player.position.z - n.position.z);
+      if (dist < bestDist) { best = n; bestDist = dist; }
+    }
+    return best;
+  }
+
+  private mountHorse(horse: Horse): void {
+    if (this.mountedHorse) this.dismountHorse();
+    const wasTownHorse = horse.owner === 'town' || horse.owner === 'law';
+    const witnessed = this.npcs.some((n) => !n.dead && !n.tiedUp &&
+      Math.hypot(n.position.x - horse.position.x, n.position.z - horse.position.z) < 20 &&
+      this.hasLineOfSight(n.position, horse.position));
+
+    horse.mount();
+    horse.owner = 'player';
+    if (wasTownHorse) {
+      horse.stolen = true;
+      this.alertTownCrime('horse_theft', witnessed, 25);
+      this.showPickupLog(witnessed ? 'Roubou um cavalo! A cidade viu. Fuja!' : 'Roubou um cavalo sem testemunhas.');
+    } else {
+      this.showPickupLog(horse.buckTimer > 0 ? 'Cavalo selvagem! Segure firme enquanto ele corcoveia.' : 'Montou o cavalo. [G] desmontar.');
+    }
+    this.mountedHorse = horse;
+    this.player.mounted = true;
+  }
+
+  private dismountHorse(): void {
+    if (!this.mountedHorse) return;
+    const h = this.mountedHorse;
+    h.dismount();
+    // place player beside the horse
+    const side = new THREE.Vector3(Math.cos(h.group.rotation.y), 0, -Math.sin(h.group.rotation.y)).multiplyScalar(1.5);
+    this.player.position.x = THREE.MathUtils.clamp(h.position.x + side.x, -122, 122);
+    this.player.position.z = THREE.MathUtils.clamp(h.position.z + side.z, -122, 122);
+    this.mountedHorse = null;
+    this.player.mounted = false;
+    this.showPickupLog('Desmontou. O cavalo vai seguir você.');
+  }
+
+  private alertTownCrime(type: import('../systems/EconomySystem').CrimeType, witnessed: boolean, bountyValue = 0): void {
+    const hidden = this.bandanaOn;
+    this.economy.commitCrime(type, witnessed, hidden ? 0 : bountyValue, hidden);
+    if (witnessed) {
+      for (const n of this.npcs) {
+        if (!n.dead && !n.tiedUp && Math.hypot(n.position.x - this.player.position.x, n.position.z - this.player.position.z) < 34) {
+          n.alertCrime();
+        }
+      }
+      if (type === 'bank_robbery' || type === 'vault_robbery') {
+        this.alarmActive = true;
+        this.alarmTimer = 35;
+        this.economy.triggerAlarm(!hidden);
+      }
+    }
+  }
+
+  private onNpcShootPlayer(damage: number, from: THREE.Vector3): void {
+    this.player.takeDamage(damage);
+    this.showPickupLog(`Tiro da lei! -${damage} vida (de ${Math.round(from.x)}, ${Math.round(from.z)}). [T] remédio`);
+    if (this.player.health <= 0) this.handlePlayerDeath();
+  }
+
+  private handlePlayerDeath(): void {
+    const fine = Math.min(this.economy.money, Math.max(15, Math.round(this.economy.money * 0.2)));
+    this.economy.spendMoney(fine);
+    this.economy.clearWanted(false);
+    this.alarmActive = false;
+    this.alarmTimer = 0;
+    for (const n of this.npcs) n.hostile = false;
+    if (this.mountedHorse) this.dismountHorse();
+    this.player.health = this.player.maxHealth;
+    const x = 71;
+    const z = -39;
+    this.player.position.set(x, this.getTerrainHeight(x, z) + 1.7, z);
+    this.showPickupLog(`Você caiu. A lei cobrou $${fine} e o levou para a saída da cidade.`);
+  }
+
+  private updateWestern(dt: number): void {
+    const time = this.clock.elapsedTime;
+    const p = this.player.position;
+    const inTown = this.town.isInTown(p.x, p.z);
+
+    if (this.alarmTimer > 0) {
+      this.alarmTimer -= dt;
+      if (this.alarmTimer <= 0) this.alarmActive = false;
+    }
+
+    this.lawSeeingPlayer = false;
+    const ctx = {
+      dt,
+      playerPos: p,
+      wantedLevel: this.economy.wantedLevel,
+      alarmActive: this.alarmActive,
+      canSeePlayer: (pos: THREE.Vector3) => {
+        const dist = pos.distanceTo(p);
+        if (dist > 40) return false;
+        const eyeFrom = pos.clone(); eyeFrom.y += 1.6;
+        const eyeTo = p.clone(); eyeTo.y += 0.1;
+        return this.hasLineOfSight(eyeFrom, eyeTo);
+      },
+      onShootPlayer: (damage: number, from: THREE.Vector3) => this.onNpcShootPlayer(damage, from),
+      resolveCollision: (pos: THREE.Vector3, radius = 0.4) => this.town.resolveCollision(pos, radius),
+      getGroundHeight: (x: number, z: number) => this.getTerrainHeight(x, z),
+    };
+    for (const npc of this.npcs) {
+      npc.update(ctx);
+      if (npc.state === 'COMBAT' && !npc.dead && !npc.tiedUp && npc.position.distanceTo(p) < 36 && ctx.canSeePlayer(npc.position)) {
+        this.lawSeeingPlayer = true;
+      }
+    }
+
+    for (const h of this.horses) {
+      if (h === this.mountedHorse) continue;
+      h.update(dt, time, p, !this.mountedHorse && h.owner === 'player');
+      if (!h.mounted) this.town.resolveCollision(h.position, 0.5);
+    }
+
+    if (this.economy.update(dt, this.lawSeeingPlayer, !inTown)) {
+      this.showPickupLog(this.economy.wantedLevel === 0
+        ? 'A lei perdeu seu rastro. Você não é mais procurado.'
+        : `Procurado reduzido para ${this.economy.wantedLevel} estrela(s).`);
+    }
+
+    this.trade.update(dt, (x, z) => this.getTerrainHeight(x, z));
+    this.updateHoldup(dt);
+  }
+
+  private updateHoldup(dt: number): void {
+    if (!this.holdup) return;
+    const target = this.town.interactables.find((it) => it.id === this.holdup?.target);
+    if (!target || !this.input.state.fire || !this.input.state.pointerLocked ||
+        Math.hypot(this.player.position.x - target.position.x, this.player.position.z - target.position.z) > target.radius + 1.2) {
+      this.holdup = null;
+      this.hideHoldupBar();
+      this.showPickupLog('Assalto interrompido. Mantenha a munição apontada e fique perto.');
+      return;
+    }
+    this.holdup.progress += dt;
+    const ratio = Math.min(1, this.holdup.progress / this.holdup.duration);
+    const fill = document.getElementById('holdup-fill');
+    const label = document.getElementById('holdup-label');
+    if (fill) fill.style.width = `${Math.round(ratio * 100)}%`;
+    if (label) label.textContent = this.holdup.target === 'bank_vault' ? 'ARROMBANDO COFRE...' : 'ASSALTANDO CAIXA...';
+    if (ratio < 1) return;
+
+    const isVault = this.holdup.target === 'bank_vault';
+    const loot = isVault ? 240 + Math.floor(Math.random() * 80) : 65 + Math.floor(Math.random() * 45);
+    this.economy.addMoney(loot);
+    if (isVault) this.inventory.add('gold_bar', 1);
+    this.economy.robberyLoot += loot;
+    this.holdup = null;
+    this.hideHoldupBar();
+    this.alertTownCrime(isVault ? 'vault_robbery' : 'bank_robbery', true, isVault ? 120 : 60);
+    this.showPickupLog(isVault
+      ? `Cofre aberto! R$ ${loot} + 1 barra de ouro. ALARME GERAL! Fuja!`
+      : `Caixa assaltada! $${loot}. O alarme tocou! Fuja!`);
+    this.input.consumeFirePress();
+    this.input.consumeFireRelease();
+  }
+
+  private hideHoldupBar(): void {
+    document.getElementById('holdup-bar')?.classList.remove('visible');
+  }
+
+  private startHoldup(target: 'bank_teller' | 'bank_vault'): void {
+    this.holdup = { target, progress: 0, duration: target === 'bank_vault' ? 6 : 3.4 };
+    document.getElementById('holdup-bar')?.classList.add('visible');
+    const fill = document.getElementById('holdup-fill');
+    if (fill) fill.style.width = '0%';
+    this.showPickupLog('Segure o clique esquerdo apontado para o alvo até completar o assalto.');
+  }
+
+  private handleTownInteractable(it: import('../entities/Town').TownInteractable): void {
+    switch (it.id) {
+      case 'bank_teller': this.openBankDialogue(); break;
+      case 'bank_vault': this.openVaultDialogue(); break;
+      case 'store_shop': this.openStoreDialogue(); break;
+      case 'store_sell': this.openSellDialogue(); break;
+      case 'saloon_bar': this.openSaloonDialogue(); break;
+      case 'saloon_room': this.openRoomDialogue(); break;
+      case 'sheriff_desk': this.openSheriffDialogue(); break;
+      case 'stable_buy': this.openStableDialogue(); break;
+    }
+  }
+
+  private openDialogue(title: string, body: string, options: Array<{ key: string; label: string; disabled?: boolean; action: () => void }>): void {
+    this.dialogue.open({
+      title,
+      body,
+      options: options.map((o) => ({ key: o.key, label: o.label, disabled: o.disabled })),
+      onSelect: (i) => options[i]?.action(),
+    });
+  }
+
+  private openBankDialogue(): void {
+    const deposit = Math.min(this.economy.money, 100);
+    this.openDialogue('BANCO — CAIXA', `Saldo em mãos: $${this.economy.money}. Recompensa ativa: $${this.economy.bounty}.`, [
+      { key: 'deposit', label: `Depositar $${deposit} no banco`, disabled: deposit <= 0, action: () => {
+        const amount = this.economy.deposit(Math.min(this.economy.money, 100));
+        this.dialogue.setBody(`Guardou $${amount}. Em mãos: $${this.economy.money} • No banco: $${this.economy.bankBalance}.`);
+      } },
+      { key: 'withdraw', label: `Sacar $${Math.min(this.economy.bankBalance, 100)} do banco`, disabled: this.economy.bankBalance <= 0, action: () => {
+        const amount = this.economy.withdraw(Math.min(this.economy.bankBalance, 100));
+        this.dialogue.setBody(`Sacou $${amount}. Em mãos: $${this.economy.money} • No banco: $${this.economy.bankBalance}.`);
+      } },
+      { key: 'rob', label: 'ASSALTAR O CAIXA (apontar arma)', action: () => {
+        this.dialogue.close();
+        this.startHoldup('bank_teller');
+      } },
+      { key: 'leave', label: 'Sair', action: () => this.dialogue.close() },
+    ]);
+  }
+
+  private openVaultDialogue(): void {
+    this.openDialogue('BANCO — COFRE DE FERRO', 'O cofre reúne o dinheiro do condado e barras de ouro. Arrombar leva tempo e dispara o alarme.', [
+      { key: 'crack', label: 'ARROMBAR O COFRE (6s, alarme)', action: () => {
+        this.dialogue.close();
+        this.startHoldup('bank_vault');
+      } },
+      { key: 'leave', label: 'Sair', action: () => this.dialogue.close() },
+    ]);
+  }
+
+  private openSellDialogue(): void {
+    this.openTradeGoodsDialogue('MERCADO DE RED ROCK — VENDA', 'red_rock', 'sell',
+      'Red Rock paga pouco por peles. Leve-as a Fort Mesa ou negocie com as caravanas.');
+  }
+
+  private openStoreDialogue(): void {
+    this.openTradeGoodsDialogue('MERCADO DE RED ROCK — COMPRA', 'red_rock', 'buy',
+      'Remédio e munição são caros na cidade. Peles valem mais em Fort Mesa.');
+  }
+
+  private openOutpostDialogue(): void {
+    this.openTradeGoodsDialogue('FORT MESA — COMPRA', 'fort_mesa', 'buy',
+      'Remédio e pólvora baratos. Peles e ouro têm ótimo preço aqui — use a aba de venda.');
+  }
+
+  private openOutpostSellDialogue(): void {
+    this.openTradeGoodsDialogue('FORT MESA — VENDA', 'fort_mesa', 'sell',
+      'O posto paga muito bem por peles e ouro trazidos de Red Rock.');
+  }
+
+  private openCaravanDialogue(caravan: TradeCaravan): void {
+    const from = this.trade.settlements[caravan.from].name;
+    const to = this.trade.settlements[caravan.to].name;
+    const price = (item: TradeItemId, buying: boolean) => this.trade.caravanPrice(caravan, item, buying);
+    type Opt = { key: string; label: string; disabled?: boolean; action: () => void };
+
+    const medPack = 1;
+    const medCost = price('medicine', true) * medPack;
+    const ammoPack = TRADE_PACK.round_revolver ?? 12;
+    const ammoCost = price('round_revolver', true) * ammoPack;
+
+    const sellable: TradeItemId[] = ['pelt_deer', 'pelt_moose', 'gold_bar', 'pelt_rabbit'];
+    const bestSell = sellable.find((i) => this.inventory.has(i, 1));
+    const opts: Opt[] = [
+      { key: 'med', label: `Comprar 1x remédio ($${medCost})`, disabled: this.economy.money < medCost, action: () => {
+        if (!this.economy.spendMoney(medCost)) return;
+        this.inventory.add('medicine', medPack);
+        this.economy.addFame(1);
+        this.dialogue.setBody(`Comprou remédio por $${medCost}. Dinheiro: $${this.economy.money}.`);
+      } },
+      { key: 'ammo', label: `Comprar ${ammoPack}x cartucho .38 ($${ammoCost})`, disabled: this.economy.money < ammoCost, action: () => {
+        if (!this.economy.spendMoney(ammoCost)) return;
+        this.inventory.add('round_revolver', ammoPack);
+        this.economy.addFame(1);
+        this.dialogue.setBody(`Comprou ${ammoPack}x .38 por $${ammoCost}. Dinheiro: $${this.economy.money}.`);
+      } },
+    ];
+    if (bestSell) {
+      const pay = price(bestSell, false);
+      opts.push({ key: 'sell', label: `Vender 1x ${ITEM_LABEL[bestSell].toLowerCase()} ($${pay})`, action: () => {
+        if (!this.inventory.remove(bestSell, 1)) return;
+        this.economy.addMoney(pay);
+        this.economy.addFame(1);
+        this.dialogue.setBody(`Vendeu ${ITEM_LABEL[bestSell].toLowerCase()} por $${pay}. Dinheiro: $${this.economy.money}.`);
+      } });
+    } else {
+      opts.push({ key: 'rob', label: 'ASSALTAR A CARAVANA (saque + crime)', action: () => {
+        this.dialogue.close();
+        const loot = 40 + Math.floor(Math.random() * 60);
+        this.economy.addMoney(loot);
+        this.alertTownCrime('horse_theft', true, 35);
+        this.showPickupLog(`Assaltou ${caravan.name}! Saqueou $${loot}.`);
+      } });
+    }
+    opts.push({ key: 'leave', label: 'Sair', action: () => this.dialogue.close() });
+
+    this.openDialogue(caravan.name.toUpperCase(),
+      `Rota: ${from} → ${to}. Carga: ${caravan.cargo.map((i) => ITEM_LABEL[i]).join(', ')}. Dinheiro: $${this.economy.money}.`,
+      opts);
+  }
+
+  private openTradeGoodsDialogue(
+    title: string,
+    settlement: import('../systems/TradeSystem').SettlementId,
+    mode: 'buy' | 'sell',
+    body: string,
+  ): void {
+    type Opt = { key: string; label: string; disabled?: boolean; action: () => void };
+    const opts: Opt[] = [];
+    if (mode === 'buy') {
+      const buyList: TradeItemId[] = ['medicine', 'bandana', 'round_revolver'];
+      for (const item of buyList) {
+        const pack = TRADE_PACK[item] ?? 1;
+        const total = this.trade.buyPrice(settlement, item) * pack;
+        opts.push({
+          key: `buy_${item}`,
+          label: `Comprar ${pack}x ${ITEM_LABEL[item].toLowerCase()} ($${total})`,
+          disabled: this.economy.money < total || (item === 'bandana' && this.inventory.has('bandana', 1)),
+          action: () => {
+            if (!this.economy.spendMoney(total)) return;
+            this.inventory.add(item, pack);
+            this.trade.recordBuy(settlement, item, pack);
+            this.economy.addFame(1);
+            this.dialogue.setBody(`Comprou ${pack}x ${ITEM_LABEL[item].toLowerCase()} por $${total}. Dinheiro: $${this.economy.money}.`);
+          },
+        });
+      }
+    } else {
+      const sellList: TradeItemId[] = ['pelt_deer', 'pelt_moose', 'pelt_rabbit', 'gold_bar', 'meat_cooked'];
+      const owned = sellList.filter((i) => this.inventory.has(i, 1)).slice(0, 3);
+      for (const item of owned) {
+        const total = this.trade.sellPrice(settlement, item);
+        opts.push({
+          key: `sell_${item}`,
+          label: `Vender 1x ${ITEM_LABEL[item].toLowerCase()} ($${total})`,
+          action: () => {
+            if (!this.inventory.remove(item, 1)) return;
+            this.economy.addMoney(total);
+            this.trade.recordSell(settlement, item, 1);
+            this.economy.addFame(1);
+            this.dialogue.setBody(`Vendeu ${ITEM_LABEL[item].toLowerCase()} por $${total}. Dinheiro: $${this.economy.money}.`);
+          },
+        });
+      }
+      if (opts.length === 0) {
+        opts.push({ key: 'none', label: 'Sem itens para vender', disabled: true, action: () => {} });
+      }
+    }
+    opts.push({ key: 'leave', label: 'Sair', action: () => this.dialogue.close() });
+    this.openDialogue(title, `${body} Seu dinheiro: $${this.economy.money}.`, opts.slice(0, 4));
+  }
+
+  private openSaloonDialogue(): void {
+    this.openDialogue('SALOON — BAR', 'Uísque, rum e conversa. Alguns dizem que as melhores pistas nascem aqui.', [
+      { key: 'whiskey', label: 'Tomar uísque ($6) — recupera 10 vida', disabled: this.economy.money < 6, action: () => {
+        if (!this.economy.spendMoney(6)) return;
+        this.player.heal(10);
+        this.dialogue.setBody(`Um gole forte. Vida: ${Math.round(this.player.health)}. Dinheiro: $${this.economy.money}.`);
+      } },
+      { key: 'leave', label: 'Sair', action: () => this.dialogue.close() },
+    ]);
+  }
+
+  private openRoomDialogue(): void {
+    this.openDialogue('SALOON — QUARTO', 'Uma cama e um banho quente. O tempo passa algumas horas.', [
+      { key: 'rent', label: 'Alugar quarto ($12) — dormir e curar', disabled: this.economy.money < 12, action: () => {
+        if (!this.economy.spendMoney(12)) return;
+        this.advanceTime(5);
+        this.player.heal(35);
+        this.dialogue.close();
+        this.showPickupLog('Você descansou no Saloon. Vida restaurada.');
+      } },
+      { key: 'leave', label: 'Sair', action: () => this.dialogue.close() },
+    ]);
+  }
+
+  private openSheriffDialogue(): void {
+    const bounty = this.bountyTarget && !this.bountyTarget.dead ? this.bountyTarget.bountyValue : 0;
+    this.openDialogue('SHERIFF — PROCURADOS',
+      `Fama: ${this.economy.fame} • Infâmia: ${this.economy.infamy} • Sua recompensa: $${this.economy.bounty}.` +
+      (bounty > 0 ? ` Há um foras-da-lei à vista: $${bounty}.` : ''), [
+      { key: 'pay', label: `Pagar minha recompensa ($${this.economy.bounty})`, disabled: this.economy.bounty <= 0 || this.economy.money < this.economy.bounty, action: () => {
+        if (this.economy.payBounty()) {
+          this.alarmActive = false;
+          this.alarmTimer = 0;
+          for (const n of this.npcs) n.hostile = false;
+          this.economy.addFame(2);
+          this.dialogue.setBody('Recompensa paga. A lei deixa de te procurar.');
+        }
+      } },
+      { key: 'claim', label: `Entregar foras-da-lei Cobra ($${bounty})`, disabled: bounty <= 0 || !this.bountyTarget || (!this.bountyTarget.tiedUp && !this.bountyTarget.dead), action: () => {
+        if (!this.bountyTarget) return;
+        this.economy.addMoney(this.bountyTarget.bountyValue);
+        this.economy.addFame(5);
+        this.bountyTarget = null;
+        this.dialogue.setBody(`Recompensa cobrada! +$${bounty}.`);
+      } },
+      { key: 'leave', label: 'Sair', action: () => this.dialogue.close() },
+    ]);
+  }
+
+  private openStableDialogue(): void {
+    this.openDialogue('ESTÁBULO', `Seu dinheiro: $${this.economy.money}. Um cavalo selado facilita a fuga.`, [
+      { key: 'buy', label: 'Comprar cavalo selado ($90) — sem recompensa', disabled: this.economy.money < 90, action: () => {
+        if (!this.economy.spendMoney(90)) return;
+        const hx = 63;
+        const hz = -66;
+        const horse = new Horse('player', new THREE.Vector3(hx, this.getTerrainHeight(hx, hz), hz),
+          (x, z) => this.getTerrainHeight(x, z), { saddle: true, seed: Math.floor(this.clock.elapsedTime * 100) });
+        horse.owner = 'player';
+        this.horses.push(horse);
+        this.scene.add(horse.group);
+        this.economy.addFame(2);
+        this.dialogue.setBody('Cavalo comprado! Ele está no curral e vai te seguir.');
+      } },
+      { key: 'leave', label: 'Sair', action: () => this.dialogue.close() },
+    ]);
+  }
+
+  private openNpcDialogue(npc: Npc): void {
+    const line = npc.dialogue[Math.floor(Math.random() * npc.dialogue.length)] ?? '...';
+    this.openDialogue(npc.name.toUpperCase(), `"${line}"`, [
+      { key: 'bye', label: 'Encerrar conversa', action: () => this.dialogue.close() },
+    ]);
+  }
+
   private handleInteraction(): void {
     if (!this.input.consumeInteractPress()) return;
     if (!this.input.state.pointerLocked) return;
+
+    if (this.mountedHorse) {
+      this.showPickupLog('Desmonte com [G] antes de interagir.');
+      return;
+    }
+
+    // Traveling trader caravan
+    const caravan = this.trade.getNearbyCaravan(this.player.position);
+    if (caravan) {
+      this.openCaravanDialogue(caravan);
+      return;
+    }
+
+    // Fort Mesa trading post
+    const fort = this.trade.settlements.fort_mesa;
+    if (Math.hypot(this.player.position.x - fort.x, this.player.position.z - fort.z) < 6) {
+      this.openOutpostDialogue();
+      return;
+    }
+
+    // Town interactables (bank, store, saloon, sheriff, stable)
+    const townIt = this.town.getNearbyInteractable(this.player.position);
+    if (townIt) {
+      this.handleTownInteractable(townIt);
+      return;
+    }
+
+    // Mount a nearby horse (wild, player-owned, or stolen)
+    const horse = this.getNearbyHorse(2.7);
+    if (horse) {
+      this.mountHorse(horse);
+      return;
+    }
+
+    // Talk to nearby townsfolk / law
+    const npc = this.getNearbyNpc(2.8);
+    if (npc && !npc.hostile) {
+      this.openNpcDialogue(npc);
+      return;
+    }
 
     // Cart interactions (load/unload)
     if (this.isNearCart(2.8)) {
@@ -765,15 +1502,71 @@ export class Engine {
   }
 
   private handleWeaponInput(): void {
+    if (this.input.consumeMutePress()) {
+      const muted = this.audio.toggleMute();
+      const el = document.getElementById('status-audio');
+      if (el) el.textContent = muted ? 'SOM OFF' : 'SOM ON';
+      this.showPickupLog(muted ? 'Som desligado. [P] reativar.' : 'Som ligado.');
+      if (!muted) this.audio.play('ui_click');
+    }
     if (this.input.consumeSlot1Press()) {
       this.cancelBowDraw();
       this.weapons.equip('bow');
+      this.audio.play('ui_click', { rate: 0.85 });
       this.showPickupLog('Equipou: Arco de caça (segure para puxar, solte para disparar).');
     }
     if (this.input.consumeSlot2Press()) {
       this.cancelBowDraw();
       this.weapons.equip('rifle');
-      this.showPickupLog('Equipou: Rifle .30 (mais potente, danifica a pele).');
+      this.audio.play('reload', { volume: 0.6 });
+      this.showPickupLog(`Equipou: ${this.weapons.def.name}. [X] alterna variante.`);
+    }
+    if (this.input.consumeSlot3Press()) {
+      this.cancelBowDraw();
+      this.weapons.equip('revolver');
+      this.audio.play('reload', { volume: 0.6 });
+      this.showPickupLog(`Equipou: ${this.weapons.def.name}. [X] alterna variante (duelo = disparo rápido).`);
+    }
+    if (this.input.consumeSlot4Press()) {
+      this.cancelBowDraw();
+      this.weapons.equip('dagger');
+      this.audio.play('dagger', { volume: 0.5 });
+      this.showPickupLog('Equipou: Adaga (ataque silencioso corpo a corpo).');
+    }
+    if (this.input.consumeSlot5Press()) {
+      this.cancelBowDraw();
+      this.weapons.equip('lasso');
+      this.audio.play('lasso', { volume: 0.5 });
+      this.showPickupLog('Equipou: Laço (captura NPCs para recompensa).');
+    }
+    if (this.input.consumeVariantPress()) {
+      this.cancelBowDraw();
+      this.audio.play('reload', { volume: 0.75 });
+      const msg = this.weapons.cycleVariant();
+      if (msg) this.showPickupLog(msg);
+    }
+    if (this.input.consumeBandanaPress()) {
+      if (!this.inventory.has('bandana', 1)) {
+        this.showPickupLog('Você não tem bandana. Compre no Mercado ($18).');
+      } else {
+        this.bandanaOn = !this.bandanaOn;
+        this.audio.play('bandana');
+        this.updateDisguiseUi();
+        this.showPickupLog(this.bandanaOn
+          ? 'Bandana no rosto: testemunhas não reconhecem você. Crimes não geram recompensa.'
+          : 'Bandana guardada. Seus atos serão reconhecidos.');
+      }
+    }
+    if (this.input.consumeMedicinePress()) {
+      if (this.inventory.has('medicine', 1) && this.player.health < this.player.maxHealth) {
+        this.inventory.remove('medicine', 1);
+        this.player.heal(45);
+        this.showPickupLog(`Usou remédio. Vida: ${Math.round(this.player.health)}.`);
+      } else {
+        this.showPickupLog(this.player.health >= this.player.maxHealth
+          ? 'Você já está com a vida cheia.'
+          : 'Sem remédio. Compre no Mercado.');
+      }
     }
     if (this.input.consumeAmmoPress()) {
       this.cancelBowDraw();
@@ -797,7 +1590,10 @@ export class Engine {
     }
 
     if (this.input.consumeCampfirePress()) {
-      if (this.isNearCampfire()) {
+      const fort = this.trade.settlements.fort_mesa;
+      if (Math.hypot(this.player.position.x - fort.x, this.player.position.z - fort.z) < 6) {
+        this.openOutpostSellDialogue();
+      } else if (this.isNearCampfire()) {
         if (this.campfire.state === 'LIT') {
           this.campfire.extinguish();
           this.showPickupLog('Você apagou a fogueira.');
@@ -814,7 +1610,8 @@ export class Engine {
     }
 
     if (this.input.consumeDropPress()) {
-      this.dropCarriedAnimal();
+      if (this.mountedHorse) this.dismountHorse();
+      else this.dropCarriedAnimal();
     }
 
     if (this.input.consumeCartPress()) {
@@ -828,9 +1625,10 @@ export class Engine {
     const firePressed = this.input.consumeFirePress();
     const fireReleased = this.input.consumeFireRelease();
 
-    if (this.weapons.def.id === 'rifle') {
-      if (firePressed) this.tryShootRifle();
-      // ignore release for rifle
+    if (this.weapons.base === 'rifle' || this.weapons.base === 'revolver') {
+      if (firePressed) this.tryShootFirearm();
+    } else if (this.weapons.isTool) {
+      if (firePressed) this.useWeaponTool();
     } else {
       // Bow: hold to draw, release to shoot
       if (firePressed && !this.bowDrawing) {
@@ -840,6 +1638,160 @@ export class Engine {
         this.releaseBow();
       }
     }
+  }
+
+  private updateDisguiseUi(): void {
+    const el = document.getElementById('status-disguise');
+    if (!el) return;
+    el.textContent = this.bandanaOn ? 'BANDANA: IDENTIDADE OCULTA' : '';
+    el.classList.toggle('visible', this.bandanaOn);
+  }
+
+  private getWesternAimStatus(): string | undefined {
+    if (this.bandanaOn) return 'IDENTIDADE OCULTA';
+    return undefined;
+  }
+
+  private tryShootFirearm(): void {
+    if (!this.input.state.pointerLocked) return;
+    if (this.fireCooldown > 0 || this.weapons.isReloading) return;
+    if (!this.weapons.canUse()) {
+      this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
+      return;
+    }
+    const ammo = this.weapons.consumeShot();
+    if (!ammo) {
+      const error = this.weapons.beginReload();
+      this.showPickupLog(error ?? `${this.weapons.def.name} vazio. Recarregando...`);
+      return;
+    }
+    const def = this.weapons.def;
+    this.weapons.applyShotWear();
+    this.fireCooldown = def.fireCooldown;
+    this.rifleRecoil = 1;
+    this.rifleFlashTimer = 0.07;
+    this.audio.play(def.id as import('../systems/AudioSystem').SoundId, {
+      rate: 0.96 + Math.random() * 0.08,
+      throttle: 0.05,
+    });
+    this.emitShotNoise(def.noiseRadius * ammo.noiseMul);
+    if (this.town.isInTown(this.player.position.x, this.player.position.z)) {
+      this.alertTownCrime('shooting_in_town', true, 10);
+    }
+    this.fireHitscan(def.damage * ammo.damageMul, ammo);
+  }
+
+  /** Dagger and lasso: frontal cone check against NPCs and horses (and animals for dagger). */
+  private useWeaponTool(): void {
+    if (!this.input.state.pointerLocked || this.fireCooldown > 0) return;
+    if (!this.weapons.canUse()) return;
+    const def = this.weapons.def;
+    this.fireCooldown = def.fireCooldown;
+    this.weapons.applyShotWear();
+    this.audio.play(this.weapons.base === 'lasso' ? 'lasso' : 'dagger', {
+      rate: 0.95 + Math.random() * 0.1,
+    });
+    this.emitShotNoise(def.noiseRadius);
+
+    const origin = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+    this.camera.getWorldPosition(origin);
+    this.camera.getWorldDirection(dir);
+
+    const pick = <T extends { position: THREE.Vector3 }>(
+      list: T[], maxDist: number, maxAngleCos: number, isAlive: (item: T) => boolean,
+    ): T | null => {
+      let best: T | null = null;
+      let bestDist = maxDist;
+      for (const item of list) {
+        if (!isAlive(item)) continue;
+        const to = item.position.clone().sub(origin);
+        const dist = to.length();
+        if (dist > bestDist) continue;
+        to.y = 0; dir.y = 0;
+        if (to.lengthSq() > 0.0001 && to.normalize().dot(dir.clone().normalize()) < maxAngleCos) continue;
+        best = item;
+        bestDist = dist;
+      }
+      return best;
+    };
+
+    if (this.weapons.base === 'lasso') {
+      const npc = pick(this.npcs, def.range, 0.72, (n) => !n.dead && !n.tiedUp);
+      if (npc) {
+        npc.tieUp();
+        if (this.town.isInTown(this.player.position.x, this.player.position.z)) {
+          this.alertTownCrime('assault', true, 20);
+        }
+        this.economy.addFame(1);
+        this.showPickupLog(`Laçou ${npc.name}! Leve ao xerife para cobrar a recompensa.`);
+        return;
+      }
+      const horse = pick(this.horses, def.range, 0.72, (h) => !h.dead);
+      if (horse) {
+        this.mountHorse(horse);
+        return;
+      }
+      this.showPickupLog('Laço no ar. Aproxime-se de um NPC ou cavalo à frente.');
+      return;
+    }
+
+    // Dagger
+    const npc = pick(this.npcs, def.range, 0.5, (n) => !n.dead);
+    if (npc) {
+      this.registerNpcHit(npc, def.damage);
+      return;
+    }
+    const horse = pick(this.horses, def.range, 0.5, (h) => !h.dead);
+    if (horse) {
+      horse.takeDamage(def.damage);
+      if (horse.dead) this.alertTownCrime('murder', true, 20);
+      this.showPickupLog(`Adaga cravada no cavalo (-${def.damage} HP).`);
+      return;
+    }
+    const animal = pick(this.animals, def.range, 0.5, (a) => !a.isDead);
+    if (animal) {
+      this.registerAnimalHit(animal, 'body', 0);
+      animal.takeDamage(def.damage, this.player.position.clone());
+      this.showPickupLog(animal.isDead ? `Abateu: ${animal.def.name} com a adaga.` : `Acertou ${animal.def.name} com a adaga (-${def.damage} HP).`);
+      return;
+    }
+    this.showPickupLog('Adaga: nenhum alvo ao alcance.');
+  }
+
+  private registerNpcHit(npc: Npc, damage: number): void {
+    npc.takeDamage(damage);
+    this.alertTownCrime(npc.dead ? 'murder' : 'assault', true, npc.dead ? 50 : 15);
+    if (npc.dead) {
+      this.economy.addInfamy(2);
+      if (npc.bountyValue > 0) {
+        this.showPickupLog(`Abateu ${npc.name}. Recompensa de $${npc.bountyValue} disponível no xerife.`);
+      } else {
+        this.showPickupLog(`Você matou ${npc.name}! A lei vai te caçar.`);
+      }
+    } else {
+      this.showPickupLog(`Acertou ${npc.name} (-${damage} HP).`);
+    }
+  }
+
+  private findNpcByObject(obj: THREE.Object3D): Npc | null {
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      const id = cur.userData['npcId'];
+      if (typeof id === 'number') return this.npcs.find((n) => n.id === id) ?? null;
+      cur = cur.parent;
+    }
+    return null;
+  }
+
+  private findHorseByObject(obj: THREE.Object3D): Horse | null {
+    let cur: THREE.Object3D | null = obj;
+    while (cur) {
+      const id = cur.userData['horseId'];
+      if (typeof id === 'number') return this.horses.find((h) => h.id === id) ?? null;
+      cur = cur.parent;
+    }
+    return null;
   }
 
   private getNearbyCampInteractable() {
@@ -870,7 +1822,29 @@ export class Engine {
     if (!this.promptEl) return;
     let text: string | null = null;
 
-    if (this.isNearCart(2.8)) {
+    if (this.holdup) {
+      text = 'ASSALTO EM ANDAMENTO — segure o clique esquerdo apontado para o alvo';
+    } else if (this.mountedHorse) {
+      text = '[G] Desmontar   [WASD] Cavalgar   [Shift] Galope';
+    } else {
+      const fort = this.trade.settlements.fort_mesa;
+      const nearFort = Math.hypot(this.player.position.x - fort.x, this.player.position.z - fort.z) < 6;
+      const townIt = this.town.getNearbyInteractable(this.player.position);
+      const nearHorse = this.getNearbyHorse(2.7);
+      const nearNpc = this.getNearbyNpc(2.8);
+      if (nearFort) {
+        text = '[E] Comprar em Fort Mesa   [F] Vender peles/ouro';
+      } else if (townIt && (!nearHorse || Math.hypot(this.player.position.x - townIt.position.x, this.player.position.z - townIt.position.z) < 2.4)) {
+        text = townIt.label;
+      } else if (nearHorse) {
+        text = nearHorse.role === 'wild'
+          ? '[E] Montar cavalo selvagem (vai corcovear)'
+          : nearHorse.owner === 'player'
+            ? '[E] Montar meu cavalo'
+            : '[E] Roubar e montar cavalo';
+      } else if (nearNpc && !nearNpc.hostile) {
+        text = `[E] Falar com ${nearNpc.name}`;
+      } else if (this.isNearCart(2.8)) {
       if (this.shoulderedAnimal) {
         text = `[E] Colocar ${this.shoulderedAnimal.def.name.toLowerCase()} na carruagem (${this.cart.items.length}/${this.cart.capacity})   [H] Puxar/soltar`;
       } else if (this.cart.items.length > 0 && this.beltAnimals.length === 0) {
@@ -898,6 +1872,7 @@ export class Engine {
           const camp = this.getNearbyCampInteractable();
           if (camp) text = camp.label;
         }
+      }
       }
       }
     }
@@ -1009,10 +1984,10 @@ export class Engine {
       label: string;
       trophy?: string;
     }> = [
-      { id: 'carcass_moose', meat: 5, pelt: 'pelt_moose', label: 'Carca?a de alce', trophy: 'Chifres de alce' },
-      { id: 'carcass_deer', meat: 3, pelt: 'pelt_deer', label: 'Carca?a de cervo', trophy: 'Galhada de cervo' },
-      { id: 'carcass_hare', meat: 1, pelt: 'pelt_hare', label: 'Carca?a de lebre' },
-      { id: 'carcass_rabbit', meat: 1, pelt: 'pelt_rabbit', label: 'Carca?a de coelho' },
+      { id: 'carcass_moose', meat: 5, pelt: 'pelt_moose', label: 'Carcaça de alce', trophy: 'Chifres de alce' },
+      { id: 'carcass_deer', meat: 3, pelt: 'pelt_deer', label: 'Carcaça de cervo', trophy: 'Galhada de cervo' },
+      { id: 'carcass_hare', meat: 1, pelt: 'pelt_hare', label: 'Carcaça de lebre' },
+      { id: 'carcass_rabbit', meat: 1, pelt: 'pelt_rabbit', label: 'Carcaça de coelho' },
     ];
     for (const c of carcassOrder) {
       if (this.inventory.has(c.id, 1)) {
@@ -1020,7 +1995,7 @@ export class Engine {
         return;
       }
     }
-    this.showPickupLog('Sem carca?a para processar. Cace e colete um animal primeiro.');
+    this.showPickupLog('Sem carcaça para processar. Cace e colete um animal primeiro.');
   }
 
   private startProcessingMinigame(c: {
@@ -1490,16 +2465,16 @@ export class Engine {
       const toEndX = b.x - px; const toEndY = b.y - py;
       if (dist < 0.05) {
         mg.incisionProgress = Math.min(1, mg.incisionProgress + dt * 0.28);
-        mg.message = 'Bom corte... mantenha o tra?ado.';
+        mg.message = 'Bom corte... mantenha o traçado.';
         if (mg.incisionProgress >= 1) {
           mg.stageIndex = 1;
           mg.pointerDown = false;
-          mg.message = 'Incis?o completa. Agora puxe o couro pelas abas.';
+          mg.message = 'Incisão completa. Agora puxe o couro pelas abas.';
         }
       } else if (dist > 0.09 && mg.penaltyCooldown <= 0) {
         mg.quality = Math.max(1, mg.quality - 1);
         mg.penaltyCooldown = 0.8;
-        mg.message = 'Voc? saiu da linha e rasgou a pele (-1?).';
+        mg.message = 'Você saiu da linha e rasgou a pele (-1 estrela).';
       }
       void toEndX; void toEndY;
     }
@@ -1769,7 +2744,7 @@ export class Engine {
 
   private updateBowView(dt: number): void {
     if (!this.bowView) return;
-    const isBow = this.weapons.def.id === 'bow';
+    const isBow = this.weapons.base === 'bow';
     this.bowView.visible = isBow;
 
     if (!isBow) return;
@@ -1907,7 +2882,7 @@ export class Engine {
 
   private updateRifleView(dt: number): void {
     if (!this.rifleView) return;
-    const isRifle = this.weapons.def.id === 'rifle';
+    const isRifle = this.weapons.base === 'rifle';
     this.rifleView.visible = isRifle;
     if (!isRifle) return;
 
@@ -1955,7 +2930,7 @@ export class Engine {
   }
 
   private updateBowDraw(dt: number): void {
-    if (!this.bowDrawing || this.weapons.def.id !== 'bow') {
+    if (!this.bowDrawing || this.weapons.base !== 'bow') {
       this.bowTremor = Math.max(0, this.bowTremor - dt * 2);
       this.applyBowTremor(dt);
       return;
@@ -2030,6 +3005,7 @@ export class Engine {
     const damage = Math.max(8, Math.round(def.damage * ammo.damageMul * power));
     const speed = def.projectileSpeed * ammo.speedMul * THREE.MathUtils.lerp(0.35, 1.0, tension);
     const gravity = def.gravity * THREE.MathUtils.lerp(1.25, 0.85, tension);
+    this.audio.play('bow_release', { rate: 0.9 + tension * 0.25 });
     this.emitShotNoise(def.noiseRadius * ammo.noiseMul);
     this.fireArrow(damage, speed, gravity, tension, ammo);
     this.bowArrowHideTimer = 0.35;
@@ -2062,30 +3038,8 @@ export class Engine {
   private getAimStatus(): string | undefined {
     if (this.bowDrawing && this.bowTension >= 1) return 'TENSÃO CHEIA';
     if (this.weapons.isReloading) return undefined;
-    if (!this.weapons.hasLoadedAmmo()) return this.weapons.def.id === 'bow' ? 'SEM FLECHA' : 'VAZIO';
+    if (!this.weapons.hasLoadedAmmo()) return this.weapons.base === 'bow' ? 'SEM FLECHA' : 'VAZIO';
     return undefined;
-  }
-
-  private tryShootRifle(): void {
-    if (!this.input.state.pointerLocked) return;
-    if (this.weapons.isReloading) return;
-    if (!this.weapons.canUse()) {
-      this.showPickupLog('Arma em péssimo estado. Limpe na mesa de armas do acampamento.');
-      return;
-    }
-    const ammo = this.weapons.consumeShot();
-    if (!ammo) {
-      const error = this.weapons.beginReload();
-      this.showPickupLog(error ?? 'Rifle vazio. Recarregando...');
-      return;
-    }
-
-    const def = this.weapons.def;
-    this.weapons.applyShotWear();
-    this.rifleRecoil = 1;
-    this.rifleFlashTimer = 0.07;
-    this.emitShotNoise(def.noiseRadius * ammo.noiseMul);
-    this.fireHitscan(def.damage * ammo.damageMul, ammo);
   }
 
   private fireHitscan(damage: number, ammo: AmmoDef): void {
@@ -2095,31 +3049,46 @@ export class Engine {
     this.camera.getWorldDirection(dir);
 
     const ray = new THREE.Raycaster(origin, dir, 0.1, 220);
-    // collect animal meshes
     const targets: THREE.Object3D[] = [];
     for (const a of this.animals) {
       if (!a.isDead) targets.push(a.group);
     }
+    for (const n of this.npcs) {
+      if (!n.dead) targets.push(n.group);
+    }
+    for (const h of this.horses) {
+      if (!h.dead && h !== this.mountedHorse) targets.push(h.group);
+    }
     const hits = ray.intersectObjects(targets, true);
-    if (hits.length > 0) {
-      const hit = hits[0];
-      const animal = this.findAnimalByObject(hit.object);
-      if (animal && !animal.isDead) {
-        const zone = this.getAnimalHitZone(hit.object);
-        const finalDamage = this.computeAnimalDamage(damage, zone, 1);
-        this.registerAnimalHit(animal, zone, ammo.peltPenalty);
-        animal.takeDamage(finalDamage, this.player.position.clone());
-        const zoneLabel = this.getZoneLabel(zone);
-        if (animal.isDead) {
-          this.spawnOdorSource(animal.position.clone(), 'blood', 18, 90);
-          this.showPickupLog(`Abateu: ${animal.def.name} (tiro no(a) ${zoneLabel}).`);
-        } else {
-          this.spawnOdorSource(animal.position.clone(), 'blood', 10, 25);
-          this.showPickupLog(`Acertou ${animal.def.name} no(a) ${zoneLabel} (-${finalDamage} HP, ${animal.health} restante).`);
-        }
+    if (hits.length === 0) return;
+
+    const hit = hits[0];
+    const npc = this.findNpcByObject(hit.object);
+    if (npc && !npc.dead) {
+      this.registerNpcHit(npc, damage);
+      return;
+    }
+    const horse = this.findHorseByObject(hit.object);
+    if (horse && !horse.dead) {
+      horse.takeDamage(damage);
+      if (horse.dead) this.alertTownCrime('murder', true, 20);
+      this.showPickupLog(`Acertou o cavalo (-${damage} HP${horse.dead ? ', morreu' : ''}).`);
+      return;
+    }
+    const animal = this.findAnimalByObject(hit.object);
+    if (animal && !animal.isDead) {
+      const zone = this.getAnimalHitZone(hit.object);
+      const finalDamage = this.computeAnimalDamage(damage, zone, 1);
+      this.registerAnimalHit(animal, zone, ammo.peltPenalty);
+      animal.takeDamage(finalDamage, this.player.position.clone());
+      const zoneLabel = this.getZoneLabel(zone);
+      if (animal.isDead) {
+        this.spawnOdorSource(animal.position.clone(), 'blood', 18, 90);
+        this.showPickupLog(`Abateu: ${animal.def.name} (tiro no(a) ${zoneLabel}).`);
+      } else {
+        this.spawnOdorSource(animal.position.clone(), 'blood', 10, 25);
+        this.showPickupLog(`Acertou ${animal.def.name} no(a) ${zoneLabel} (-${finalDamage} HP, ${animal.health} restante).`);
       }
-    } else {
-      // small miss feedback is optional
     }
   }
 
@@ -2198,6 +3167,28 @@ export class Engine {
             hitAnimal = animal;
             hitZone = this.getAnimalHitZone(hit.object);
           }
+        }
+      }
+
+      // Arrows can also hit NPCs and horses
+      if (!hitAnimal && moveLen > 0.00001) {
+        const ray = new THREE.Raycaster(p.mesh.position.clone(), moveDir, 0, moveLen + 0.15);
+        const people: THREE.Object3D[] = [];
+        for (const n of this.npcs) if (!n.dead) people.push(n.group);
+        for (const h of this.horses) if (!h.dead && h !== this.mountedHorse) people.push(h.group);
+        const pHits = ray.intersectObjects(people, true);
+        if (pHits.length > 0) {
+          const npc = this.findNpcByObject(pHits[0].object);
+          const horse = npc ? null : this.findHorseByObject(pHits[0].object);
+          if (npc) this.registerNpcHit(npc, p.damage);
+          else if (horse) {
+            horse.takeDamage(p.damage);
+            if (horse.dead) this.alertTownCrime('murder', true, 20);
+            this.showPickupLog(`Flecha acertou o cavalo (-${p.damage} HP).`);
+          }
+          this.scene.remove(p.mesh);
+          this.projectiles.splice(i, 1);
+          continue;
         }
       }
 
@@ -2327,7 +3318,7 @@ export class Engine {
         const z = (Math.random() - 0.5) * (this.terrainSize - 40);
         // keep away from camp/spawn
         const dCamp = Math.hypot(x - (-6), z - 4);
-        if (dCamp < 28) continue;
+        if (dCamp < 28 || this.isInsideTownClearance(x, z, 10)) continue;
         const y = this.getTerrainHeight(x, z);
         const pos = new THREE.Vector3(x, y, z);
         const animal = new Animal(entry.species, pos, (gx, gz) => this.getTerrainHeight(gx, gz), this.terrainSize / 2 - 6);
@@ -2621,7 +3612,7 @@ export class Engine {
       const x = (Math.random() - 0.5) * (this.terrainSize - 10);
       const z = (Math.random() - 0.5) * (this.terrainSize - 10);
       const dCamp = Math.hypot(x - (-6), z - 4);
-      if (dCamp < 8) continue;
+      if (dCamp < 8 || this.isInsideTownClearance(x, z, 4)) continue;
       const y = this.getTerrainHeight(x, z);
       const s = 0.45 + Math.random() * 0.8;
       dummy.position.set(x, y + s * 0.35, z);
@@ -2645,7 +3636,7 @@ export class Engine {
     for (let i = 0; i < count; i++) {
       const x = (Math.random() - 0.5) * (this.terrainSize - 20);
       const z = (Math.random() - 0.5) * (this.terrainSize - 20);
-      if (Math.hypot(x + 4.5, z - 4.2) < 10) continue;
+      if (Math.hypot(x + 4.5, z - 4.2) < 10 || this.isInsideTownClearance(x, z, 2)) continue;
       const y = this.getTerrainHeight(x, z);
       const g = new THREE.Group();
       g.position.set(x, y, z);
@@ -2761,7 +3752,7 @@ export class Engine {
       const x = (Math.random() - 0.5) * (this.terrainSize - 20);
       const z = (Math.random() - 0.5) * (this.terrainSize - 20);
       const dCamp = Math.hypot(x - (-6), z - 4);
-      if (dCamp < 10) continue;
+      if (dCamp < 10 || this.isInsideTownClearance(x, z, 2)) continue;
       const y = this.getTerrainHeight(x, z);
 
       const g = new THREE.Group();
@@ -2890,7 +3881,16 @@ export class Engine {
     const clearing = THREE.MathUtils.smoothstep(dist, 6, 24);
     h = THREE.MathUtils.lerp(0.6, h, clearing);
 
+    // Flat plateau for the western town (radius 26, smooth blend over 10m)
+    const townDist = Math.hypot(x - TOWN_CENTER_X, z - TOWN_CENTER_Z);
+    const townBlend = THREE.MathUtils.smoothstep(townDist, TOWN_RADIUS, TOWN_RADIUS + 10);
+    h = THREE.MathUtils.lerp(TOWN_HEIGHT, h, townBlend);
+
     return h;
+  }
+
+  private isInsideTownClearance(x: number, z: number, extra = 0): boolean {
+    return Math.hypot(x - TOWN_CENTER_X, z - TOWN_CENTER_Z) < TOWN_RADIUS + extra;
   }
 
   getTerrainHeight(x: number, z: number): number {
@@ -2945,7 +3945,7 @@ export class Engine {
       attempts++;
       const x = (Math.random() - 0.5) * (this.terrainSize - 10);
       const z = (Math.random() - 0.5) * (this.terrainSize - 10);
-      if (Math.hypot(x + 2, z - 4) < 12) continue;
+      if (Math.hypot(x + 2, z - 4) < 12 || this.isInsideTownClearance(x, z, 5)) continue;
       const y = this.getTerrainHeight(x, z);
       if (y > 7.8) continue;
       const s = 0.7 + Math.random() * 0.9;
@@ -2994,7 +3994,7 @@ export class Engine {
       attempts++;
       const x = (Math.random() - 0.5) * (this.terrainSize - 10);
       const z = (Math.random() - 0.5) * (this.terrainSize - 10);
-      if (Math.hypot(x + 2, z - 4) < 12) continue;
+      if (Math.hypot(x + 2, z - 4) < 12 || this.isInsideTownClearance(x, z, 5)) continue;
       const y = this.getTerrainHeight(x, z);
       if (y > 7.2) continue;
       const s = 0.75 + Math.random() * 1.1;
@@ -3045,7 +4045,7 @@ export class Engine {
       attempts++;
       const x = (Math.random() - 0.5) * (this.terrainSize - 10);
       const z = (Math.random() - 0.5) * (this.terrainSize - 10);
-      if (Math.hypot(x + 2, z - 4) < 14) continue;
+      if (Math.hypot(x + 2, z - 4) < 14 || this.isInsideTownClearance(x, z, 6)) continue;
       const y = this.getTerrainHeight(x, z);
       if (y > 7.0) continue;
       const s = 0.9 + Math.random() * 1.1;
@@ -3082,7 +4082,7 @@ export class Engine {
       attempts++;
       const x = (Math.random() - 0.5) * (this.terrainSize - 8);
       const z = (Math.random() - 0.5) * (this.terrainSize - 8);
-      if (Math.hypot(x + 2, z - 4) < 10) continue;
+      if (Math.hypot(x + 2, z - 4) < 10 || this.isInsideTownClearance(x, z, 2)) continue;
       const y = this.getTerrainHeight(x, z);
       const s = 0.4 + Math.random() * 1.4;
       dummy.position.set(x, y + s * 0.25, z);

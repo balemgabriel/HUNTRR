@@ -19,7 +19,11 @@ export type InventoryItemId =
   | 'arrow_light'
   | 'round_standard'
   | 'round_soft'
-  | 'round_fmj';
+  | 'round_fmj'
+  | 'round_revolver'
+  | 'medicine'
+  | 'bandana'
+  | 'gold_bar';
 
 export interface InventoryItemDef {
   id: InventoryItemId;
@@ -49,6 +53,10 @@ export const ITEM_DEFS: Record<InventoryItemId, InventoryItemDef> = {
   round_standard: { id: 'round_standard', name: 'Cartucho .30', stackable: true },
   round_soft: { id: 'round_soft', name: 'Cartucho ponta macia', stackable: true },
   round_fmj: { id: 'round_fmj', name: 'Cartucho encamisado', stackable: true },
+  round_revolver: { id: 'round_revolver', name: 'Cartucho .38', stackable: true },
+  medicine: { id: 'medicine', name: 'Remédio', stackable: true },
+  bandana: { id: 'bandana', name: 'Bandana', stackable: false },
+  gold_bar: { id: 'gold_bar', name: 'Barra de ouro', stackable: true },
 };
 
 export class Inventory {

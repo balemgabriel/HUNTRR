@@ -39,6 +39,13 @@ export class InputManager {
   private ammoPressed = false;
   private slot1Pressed = false;
   private slot2Pressed = false;
+  private slot3Pressed = false;
+  private slot4Pressed = false;
+  private slot5Pressed = false;
+  private medicinePressed = false;
+  private bandanaPressed = false;
+  private variantPressed = false;
+  private mutePressed = false;
   private firePressed = false;
   private fireReleased = false;
   private campfirePressed = false;
@@ -61,7 +68,7 @@ export class InputManager {
     document.addEventListener('selectstart', this.onSelectStart);
     document.addEventListener('contextmenu', this.onContextMenu);
 
-    // Click no canvas para capturar o mouse quando quiser jogar em 1Âª pessoa
+    // Click no canvas para capturar o mouse quando quiser jogar em 1ª pessoa
     this.canvas.addEventListener('click', () => {
       if (!this.isCaptured()) this.requestLock();
     });
@@ -200,6 +207,48 @@ export class InputManager {
     return v;
   }
 
+  consumeSlot3Press(): boolean {
+    const v = this.slot3Pressed;
+    this.slot3Pressed = false;
+    return v;
+  }
+
+  consumeSlot4Press(): boolean {
+    const v = this.slot4Pressed;
+    this.slot4Pressed = false;
+    return v;
+  }
+
+  consumeSlot5Press(): boolean {
+    const v = this.slot5Pressed;
+    this.slot5Pressed = false;
+    return v;
+  }
+
+  consumeMedicinePress(): boolean {
+    const v = this.medicinePressed;
+    this.medicinePressed = false;
+    return v;
+  }
+
+  consumeBandanaPress(): boolean {
+    const v = this.bandanaPressed;
+    this.bandanaPressed = false;
+    return v;
+  }
+
+  consumeVariantPress(): boolean {
+    const v = this.variantPressed;
+    this.variantPressed = false;
+    return v;
+  }
+
+  consumeMutePress(): boolean {
+    const v = this.mutePressed;
+    this.mutePressed = false;
+    return v;
+  }
+
   consumeFirePress(): boolean {
     const v = this.firePressed;
     this.firePressed = false;
@@ -256,8 +305,8 @@ export class InputManager {
     const hint = document.getElementById('hint');
     if (!hint) return;
     hint.textContent = this.state.pointerLocked
-      ? 'WASD mover - Shift correr - Ctrl agachar - E pegar - G soltar - H carruagem - F fogueira - B isca - 1/2 arma - Q munição - R recarregar - C limpar - Tab/Esc mouse'
-      : 'Clique no jogo para olhar - WASD mover - E interagir - H carruagem - 1/2 arma - Q munição - R recarregar - Tab trava/libera mouse';
+      ? 'WASD mover - Shift correr - E interagir/montar - G soltar/desmontar - H carruagem - F fogueira - B isca - 1..5 armas - X variante - Q munição - R recarregar - C limpar - T remédio - M bandana - P som - Tab/Esc mouse'
+      : 'Clique no jogo para olhar - WASD mover - E interagir/montar - H carruagem - 1..5 armas - X variante - T remédio - M bandana - P som - Tab trava/libera mouse';
   }
 
   private onMouseMove = (e: MouseEvent): void => {
@@ -294,8 +343,10 @@ export class InputManager {
       code === 'ShiftLeft' || code === 'ShiftRight' ||
       code === 'ControlLeft' || code === 'ControlRight' ||
       code === 'KeyE' || code === 'KeyR' || code === 'KeyF' || code === 'KeyV' || code === 'KeyB' || code === 'KeyG' ||
-      code === 'KeyQ' || code === 'KeyC' || code === 'KeyH' ||
-      code === 'Digit1' || code === 'Digit2' || code === 'Tab' || code === 'Space'
+      code === 'KeyQ' || code === 'KeyC' || code === 'KeyH' || code === 'KeyT' ||
+      code === 'KeyM' || code === 'KeyX' || code === 'KeyP' ||
+      code === 'Digit1' || code === 'Digit2' || code === 'Digit3' || code === 'Digit4' || code === 'Digit5' ||
+      code === 'Tab' || code === 'Space'
     );
   }
 
@@ -329,6 +380,13 @@ export class InputManager {
     if (e.code === 'KeyQ') this.ammoPressed = true;
     if (e.code === 'Digit1') this.slot1Pressed = true;
     if (e.code === 'Digit2') this.slot2Pressed = true;
+    if (e.code === 'Digit3') this.slot3Pressed = true;
+    if (e.code === 'Digit4') this.slot4Pressed = true;
+    if (e.code === 'Digit5') this.slot5Pressed = true;
+    if (e.code === 'KeyT') this.medicinePressed = true;
+    if (e.code === 'KeyM') this.bandanaPressed = true;
+    if (e.code === 'KeyX') this.variantPressed = true;
+    if (e.code === 'KeyP') this.mutePressed = true;
     if (e.code === 'KeyF') this.campfirePressed = true;
     if (e.code === 'KeyB') this.baitPressed = true;
     if (e.code === 'KeyG') this.dropPressed = true;

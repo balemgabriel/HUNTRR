@@ -3,11 +3,39 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>HUNTRR</title>
+    <title>WESTRRN</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <div id="app"></div>
+
+    <div id="vocation-menu">
+      <div class="voc-panel">
+        <div class="voc-logo">WESTRRN</div>
+        <div class="voc-subtitle">ESCOLHA SUA VOCAÇÃO</div>
+        <div class="voc-cards">
+          <button class="voc-card" data-vocation="bounty_hunter">
+            <div class="voc-icon">★</div>
+            <div class="voc-name">BOUNTY HUNTER</div>
+            <div class="voc-desc">Caçador de recompensas. Começa perto da cidade, pronto para rastrear foras-da-lei.</div>
+            <div class="voc-kit">Laço • Adaga • Revólver • $45</div>
+          </button>
+          <button class="voc-card" data-vocation="hunter">
+            <div class="voc-icon">⌖</div>
+            <div class="voc-name">CAÇADOR</div>
+            <div class="voc-desc">Vive no acampamento isolado na floresta, longe do povoado e da lei.</div>
+            <div class="voc-kit">Arco • Rifle de caça • Carruagem • $30</div>
+          </button>
+          <button class="voc-card" data-vocation="trader">
+            <div class="voc-icon">$</div>
+            <div class="voc-name">TRADER</div>
+            <div class="voc-desc">Comerciante com carroça e cavalo, capital para negociar ou assaltar.</div>
+            <div class="voc-kit">Carruagem • Cavalo • Revólver • $180</div>
+          </button>
+        </div>
+        <div class="voc-foot">Clique em uma vocação para começar</div>
+      </div>
+    </div>
 
     <div id="hud">
       <div id="crosshair">+</div>
@@ -16,10 +44,16 @@
         <span id="status-posture">EM PE</span>
         <span id="status-weapon">Sem arma</span>
         <span id="status-ammo">Sem munição</span>
+        <span id="status-health">VIDA 100</span>
+        <span id="status-money">$0</span>
         <span id="status-time">06:00</span>
         <span id="status-wind">Vento: --</span>
       </div>
+      <div id="status-wanted"></div>
+      <div id="status-bounty"></div>
+      <div id="status-disguise"></div>
       <div id="status-reload"></div>
+      <div id="holdup-bar"><div id="holdup-fill"></div><div id="holdup-label"></div></div>
       <canvas id="minimap" width="160" height="160"></canvas>
       <div id="interaction-prompt"></div>
       <div id="pickup-log"></div>

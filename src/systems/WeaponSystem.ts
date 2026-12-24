@@ -1,16 +1,22 @@
 import type { Inventory, InventoryItemId } from './Inventory';
 
-export type WeaponId = 'bow' | 'rifle';
+export type WeaponBase = 'bow' | 'rifle' | 'revolver' | 'dagger' | 'lasso';
+export type WeaponId =
+  | 'bow' | 'bow_recurve'
+  | 'rifle' | 'rifle_buffalo'
+  | 'revolver' | 'revolver_dueller'
+  | 'dagger' | 'lasso';
 export type BowAmmoId = 'arrow_wood' | 'arrow_broad' | 'arrow_light';
 export type RifleAmmoId = 'round_standard' | 'round_soft' | 'round_fmj';
-export type AmmoId = BowAmmoId | RifleAmmoId;
+export type RevolverAmmoId = 'round_revolver';
+export type AmmoId = BowAmmoId | RifleAmmoId | RevolverAmmoId;
 
 export interface AmmoDef {
   id: AmmoId;
   name: string;
   /** Short HUD label. */
   short: string;
-  weapon: WeaponId;
+  weapon: WeaponBase;
   damageMul: number;
   speedMul: number;
   noiseMul: number;
@@ -107,18 +113,25 @@ export const AMMO_DEFS: Record<AmmoId, AmmoDef> = {
     color: 0xd8d0b0,
     description: 'Penetração limpa. Preserva a pele.',
   },
+  round_revolver: {
+    id: 'round_revolver',
+    name: 'Cartucho .38',
+    short: '.38',
+    weapon: 'revolver',
+    damageMul: 1,
+    speedMul: 1,
+    noiseMul: 0.85,
+    peltPenalty: 1,
+    capacity: 6,
+    reloadSeconds: 1.5,
+    color: 0xd9b26a,
+    description: 'Rápido e letal a curta distância.',
+  },
 };
-
-interface ReloadState {
-  active: boolean;
-  progress: number;
-  duration: number;
-  weapon: WeaponId;
-  target: AmmoId;
-}
 
 export interface WeaponDef {
   id: WeaponId;
+  base: WeaponBase;
   name: string;
   damage: number;
   noiseRadius: number;
@@ -132,54 +145,103 @@ export interface WeaponDef {
   projectileSpeed: number;
   /** Max effective range hint (m). */
   range: number;
+  /** Minimum seconds between shots (controls fire rate). */
+  fireCooldown: number;
+  /** Cylinder / magazine capacity (firearms). */
+  capacity: number;
+  /** Multiplier on ammo reload time. */
+  reloadMul: number;
 }
 
 export const WEAPONS: Record<WeaponId, WeaponDef> = {
   bow: {
-    id: 'bow',
-    name: 'Arco de caça',
-    damage: 55,
-    noiseRadius: 8,
-    peltDamage: 0,
-    conditionLossPerShot: 0.8,
-    gravity: 9.8,
-    projectileSpeed: 42,
-    range: 55,
+    id: 'bow', base: 'bow', name: 'Arco de caça',
+    damage: 55, noiseRadius: 8, peltDamage: 0, conditionLossPerShot: 0.8,
+    gravity: 9.8, projectileSpeed: 42, range: 55, fireCooldown: 0.35, capacity: 1, reloadMul: 1,
+  },
+  bow_recurve: {
+    id: 'bow_recurve', base: 'bow', name: 'Arco recurvo',
+    damage: 78, noiseRadius: 9, peltDamage: 0, conditionLossPerShot: 0.9,
+    gravity: 9.8, projectileSpeed: 52, range: 70, fireCooldown: 0.3, capacity: 1, reloadMul: 0.9,
   },
   rifle: {
-    id: 'rifle',
-    name: 'Rifle .30',
-    damage: 100,
-    noiseRadius: 120,
-    peltDamage: 1,
-    conditionLossPerShot: 1.6,
-    gravity: 0,
-    projectileSpeed: 0,
-    range: 180,
+    id: 'rifle', base: 'rifle', name: 'Rifle .30',
+    damage: 100, noiseRadius: 120, peltDamage: 1, conditionLossPerShot: 1.6,
+    gravity: 0, projectileSpeed: 0, range: 180, fireCooldown: 0.85, capacity: 5, reloadMul: 1,
+  },
+  rifle_buffalo: {
+    id: 'rifle_buffalo', base: 'rifle', name: 'Rifle Buffalo .50',
+    damage: 185, noiseRadius: 150, peltDamage: 2, conditionLossPerShot: 2.1,
+    gravity: 0, projectileSpeed: 0, range: 220, fireCooldown: 1.35, capacity: 3, reloadMul: 1.25,
+  },
+  revolver: {
+    id: 'revolver', base: 'revolver', name: 'Revólver .38',
+    damage: 62, noiseRadius: 85, peltDamage: 1, conditionLossPerShot: 1.1,
+    gravity: 0, projectileSpeed: 0, range: 90, fireCooldown: 0.42, capacity: 6, reloadMul: 1,
+  },
+  revolver_dueller: {
+    id: 'revolver_dueller', base: 'revolver', name: 'Revólver de Duelo',
+    damage: 58, noiseRadius: 78, peltDamage: 1, conditionLossPerShot: 1.0,
+    gravity: 0, projectileSpeed: 0, range: 85, fireCooldown: 0.16, capacity: 8, reloadMul: 0.8,
+  },
+  dagger: {
+    id: 'dagger', base: 'dagger', name: 'Adaga',
+    damage: 48, noiseRadius: 2, peltDamage: 0, conditionLossPerShot: 0.3,
+    gravity: 0, projectileSpeed: 0, range: 2.4, fireCooldown: 0.45, capacity: 0, reloadMul: 1,
+  },
+  lasso: {
+    id: 'lasso', base: 'lasso', name: 'Laço',
+    damage: 0, noiseRadius: 4, peltDamage: 0, conditionLossPerShot: 0.2,
+    gravity: 0, projectileSpeed: 0, range: 10, fireCooldown: 0.7, capacity: 0, reloadMul: 1,
   },
 };
+
+interface ReloadState {
+  active: true;
+  progress: number;
+  duration: number;
+  weapon: WeaponBase;
+  target: AmmoId;
+}
 
 export class WeaponSystem {
   current: WeaponId = 'bow';
   condition: Record<WeaponId, number> = {
-    bow: 100,
-    rifle: 100,
+    bow: 100, bow_recurve: 100,
+    rifle: 100, rifle_buffalo: 100,
+    revolver: 100, revolver_dueller: 100,
+    dagger: 100, lasso: 100,
   };
 
-  /** Ammo the player wants to use for each weapon. */
-  selectedAmmo: Record<WeaponId, AmmoId> = {
+  /** Upgrades unlocked through shops. */
+  owned: Set<WeaponId> = new Set(['bow', 'bow_recurve', 'rifle', 'rifle_buffalo', 'revolver', 'revolver_dueller', 'dagger', 'lasso']);
+  /** Selected variant for each weapon slot. */
+  activeVariant: Record<WeaponBase, WeaponId> = {
+    bow: 'bow', rifle: 'rifle', revolver: 'revolver', dagger: 'dagger', lasso: 'lasso',
+  };
+
+  /** Ammo the player wants to use for each weapon slot. */
+  selectedAmmo: Record<WeaponBase, AmmoId> = {
     bow: 'arrow_wood',
     rifle: 'round_standard',
+    revolver: 'round_revolver',
+    dagger: 'round_revolver',
+    lasso: 'round_revolver',
   };
 
   /** Ammo actually nocked/loaded. Changing type unloads the old ammo. */
-  loadedAmmo: Record<WeaponId, AmmoId | null> = {
+  loadedAmmo: Record<WeaponBase, AmmoId | null> = {
     bow: null,
     rifle: null,
+    revolver: null,
+    dagger: null,
+    lasso: null,
   };
 
   /** Rifle rounds currently in the magazine. */
   magazine = 0;
+  /** Revolver rounds currently in the cylinder. */
+  revolverMagazine = 0;
 
   /** Active nock/reload animation, when any. */
   reload: ReloadState | null = null;
@@ -190,13 +252,17 @@ export class WeaponSystem {
     return WEAPONS[this.current];
   }
 
+  get base(): WeaponBase {
+    return WEAPONS[this.current].base;
+  }
+
   get ammoDef(): AmmoDef | null {
-    const id = this.loadedAmmo[this.current];
+    const id = this.loadedAmmo[this.base];
     return id ? AMMO_DEFS[id] : null;
   }
 
   get selectedAmmoDef(): AmmoDef {
-    return AMMO_DEFS[this.selectedAmmo[this.current]];
+    return AMMO_DEFS[this.selectedAmmo[this.base]];
   }
 
   get isReloading(): boolean {
@@ -207,9 +273,15 @@ export class WeaponSystem {
     return this.reload?.progress ?? 0;
   }
 
+  get isTool(): boolean {
+    return this.base === 'dagger' || this.base === 'lasso';
+  }
+
   hasLoadedAmmo(): boolean {
-    if (this.current === 'bow') return this.loadedAmmo.bow !== null;
-    return this.magazine > 0 && this.loadedAmmo.rifle !== null;
+    if (this.base === 'bow') return this.loadedAmmo.bow !== null;
+    if (this.base === 'rifle') return this.magazine > 0 && this.loadedAmmo.rifle !== null;
+    if (this.base === 'revolver') return this.revolverMagazine > 0 && this.loadedAmmo.revolver !== null;
+    return true; // dagger / lasso
   }
 
   /** Returns false if weapon is too dirty/broken to use reliably. */
@@ -221,47 +293,75 @@ export class WeaponSystem {
     return this.canUse() && !this.isReloading && this.hasLoadedAmmo();
   }
 
-  equip(id: WeaponId): void {
+  /** Equip a weapon slot, respecting the selected variant. */
+  equip(base: WeaponBase): void {
+    const id = this.activeVariant[base];
     if (this.current === id) return;
     this.cancelReload();
     this.current = id;
     this.render();
   }
 
+  /** Switch between owned variants of the currently equipped slot ([X]). */
+  cycleVariant(): string | null {
+    const base = this.base;
+    const variants = (Object.values(WEAPONS) as WeaponDef[]).filter(
+      (d) => d.base === base && this.owned.has(d.id),
+    );
+    if (variants.length <= 1) return `Esta arma não tem variantes alternativas.`;
+    const idx = variants.findIndex((d) => d.id === this.current);
+    const next = variants[(idx + 1) % variants.length];
+    this.selectVariant(next.id);
+    return `Variante: ${next.name} (dano ${next.damage}, cadência ${(1 / next.fireCooldown).toFixed(1)} tiro/s).`;
+  }
+
+  selectVariant(id: WeaponId): void {
+    if (!this.owned.has(id)) return;
+    const def = WEAPONS[id];
+    this.activeVariant[def.base] = id;
+    this.current = id;
+    // Clamp magazine if switching to a smaller cylinder/magazine
+    if (def.base === 'rifle') this.magazine = Math.min(this.magazine, def.capacity);
+    if (def.base === 'revolver') this.revolverMagazine = Math.min(this.revolverMagazine, def.capacity);
+    this.render();
+  }
+
   /** Cycle to the next ammo type that is in inventory or already loaded. */
   selectNextAmmo(): string | null {
     if (this.reload) return 'Aguarde a recarga/nock terminar.';
-    const weapon = this.current;
-    const options = this.availableAmmo(weapon);
+    const base = this.base;
+    const options = this.availableAmmo(base);
     if (options.length === 0) {
       return 'Sem munição disponível para esta arma. Reabasteça na mesa de armas.';
     }
-    const current = this.selectedAmmo[weapon];
+    const current = this.selectedAmmo[base];
     const index = options.indexOf(current);
     const next = options[(index + 1) % options.length];
     if (next === current) return 'Você já está usando a única munição disponível.';
 
     this.unloadCurrent();
-    this.selectedAmmo[weapon] = next;
+    this.selectedAmmo[base] = next;
     const def = AMMO_DEFS[next];
     const reloadError = this.beginReload();
     this.render();
     const suffix = reloadError
       ? ` ${reloadError}`
-      : ` ${weapon === 'bow' ? 'Nockando.' : 'Recarregando.'}`;
+      : ` ${base === 'bow' ? 'Nockando.' : 'Recarregando.'}`;
     return `Munição: ${def.name} (${def.short}) - ${def.description}${suffix}`;
   }
 
-  /** Begin nock (bow) or magazine reload (rifle). Error message when impossible. */
+  /** Begin nock (bow) or magazine reload (rifle/revolver). Error message when impossible. */
   beginReload(): string | null {
     if (this.reload) return null;
     if (!this.canUse()) return 'Arma em péssimo estado. Limpe na mesa de armas do acampamento.';
 
-    const weapon = this.current;
-    const target = this.selectedAmmo[weapon];
+    const base = this.base;
+    const target = this.selectedAmmo[base];
     const def = AMMO_DEFS[target];
 
-    if (weapon === 'bow') {
+    if (this.isTool) return null;
+
+    if (base === 'bow') {
       if (this.loadedAmmo.bow) return null;
       if (!this.inventory.has(target, 1)) {
         return `Sem ${def.name.toLowerCase()}. Reabasteça na mesa de armas.`;
@@ -269,24 +369,26 @@ export class WeaponSystem {
       this.reload = {
         active: true,
         progress: 0,
-        duration: def.reloadSeconds,
-        weapon,
+        duration: def.reloadSeconds * this.def.reloadMul,
+        weapon: base,
         target,
       };
       return null;
     }
 
-    if (this.magazine > 0 && !this.loadedAmmo.rifle) this.loadedAmmo.rifle = target;
-    if (this.loadedAmmo.rifle && this.loadedAmmo.rifle !== target) this.unloadCurrent();
-    if (this.magazine >= def.capacity) return null;
+    const isRevolver = base === 'revolver';
+    const mag = isRevolver ? this.revolverMagazine : this.magazine;
+    if (mag > 0 && !this.loadedAmmo[base]) this.loadedAmmo[base] = target;
+    if (this.loadedAmmo[base] && this.loadedAmmo[base] !== target) this.unloadCurrent();
+    if (mag >= this.def.capacity) return null;
     if (!this.inventory.has(target, 1)) {
       return `Sem ${def.name.toLowerCase()}. Reabasteça na mesa de armas.`;
     }
     this.reload = {
       active: true,
       progress: 0,
-      duration: def.reloadSeconds,
-      weapon,
+      duration: def.reloadSeconds * this.def.reloadMul,
+      weapon: base,
       target,
     };
     return null;
@@ -310,13 +412,18 @@ export class WeaponSystem {
         message = `Sem ${def.name.toLowerCase()} para nockar.`;
       }
     } else {
-      const needed = def.capacity - this.magazine;
+      const isRevolver = weapon === 'revolver';
+      const capacity = WEAPONS[this.activeVariant[weapon]].capacity;
+      const currentMag = isRevolver ? this.revolverMagazine : this.magazine;
+      const needed = capacity - currentMag;
       const amount = Math.min(needed, this.inventory.get(target));
       if (amount > 0) {
         this.inventory.remove(target, amount);
-        this.loadedAmmo.rifle = target;
-        this.magazine += amount;
-        message = `Rifle recarregado: ${this.magazine}/${def.capacity} ${def.short}.`;
+        this.loadedAmmo[weapon] = target;
+        if (isRevolver) this.revolverMagazine += amount;
+        else this.magazine += amount;
+        const nextMag = isRevolver ? this.revolverMagazine : this.magazine;
+        message = `${isRevolver ? 'Revólver' : 'Rifle'} recarregado: ${nextMag}/${capacity} ${def.short}.`;
       } else {
         message = `Sem ${def.name.toLowerCase()} para recarregar.`;
       }
@@ -336,7 +443,8 @@ export class WeaponSystem {
   /** Consume the loaded round/arrow and return its definition. */
   consumeShot(): AmmoDef | null {
     if (this.reload) return null;
-    if (this.current === 'bow') {
+    const base = this.base;
+    if (base === 'bow') {
       const id = this.loadedAmmo.bow;
       if (!id) return null;
       this.loadedAmmo.bow = null;
@@ -344,8 +452,16 @@ export class WeaponSystem {
       return AMMO_DEFS[id];
     }
 
-    const id = this.loadedAmmo.rifle;
-    if (!id || this.magazine <= 0) return null;
+    const id = this.loadedAmmo[base];
+    if (!id) return null;
+    if (base === 'revolver') {
+      if (this.revolverMagazine <= 0) return null;
+      this.revolverMagazine -= 1;
+      if (this.revolverMagazine <= 0) this.loadedAmmo.revolver = null;
+      this.render();
+      return AMMO_DEFS[id];
+    }
+    if (this.magazine <= 0) return null;
     this.magazine -= 1;
     if (this.magazine <= 0) this.loadedAmmo.rifle = null;
     this.render();
@@ -382,19 +498,23 @@ export class WeaponSystem {
   }
 
   ammoText(): string {
-    const weapon = this.current;
+    const base = this.base;
     const selected = this.selectedAmmoDef;
     const reserve = this.inventory.get(selected.id);
 
-    if (weapon === 'bow') {
+    if (base === 'bow') {
       const loadedId = this.loadedAmmo.bow;
       const loaded = loadedId ? AMMO_DEFS[loadedId].short : '---';
       const count = loadedId ? 1 : 0;
       return `Flecha ${loaded} ${count}/1 • ${selected.short} x${reserve}`;
     }
 
-    const capacity = AMMO_DEFS[selected.id].capacity;
-    return `${selected.short} ${this.magazine}/${capacity} • reserva ${reserve}`;
+    if (base === 'dagger') return 'CORPO A CORPO • silenciosa';
+    if (base === 'lasso') return 'ALCANCE 10M • captura';
+
+    const capacity = this.def.capacity;
+    const current = base === 'revolver' ? this.revolverMagazine : this.magazine;
+    return `${selected.short} ${current}/${capacity} • reserva ${reserve}`;
   }
 
   render(extraStatus?: string): void {
@@ -414,7 +534,8 @@ export class WeaponSystem {
     const reloadEl = document.getElementById('status-reload');
     if (reloadEl) {
       if (this.reload) {
-        const label = this.reload.weapon === 'bow' ? 'NOCKANDO' : 'RECARREGANDO';
+        const label = this.reload.weapon === 'bow' ? 'NOCKANDO'
+          : this.reload.weapon === 'revolver' ? 'RECARREGANDO CILINDRO' : 'RECARREGANDO';
         reloadEl.textContent = `${label} ${Math.round(this.reload.progress * 100)}%`;
         reloadEl.classList.add('visible');
       } else {
@@ -424,26 +545,33 @@ export class WeaponSystem {
     }
   }
 
-  private availableAmmo(weapon: WeaponId): AmmoId[] {
+  private availableAmmo(base: WeaponBase): AmmoId[] {
     const result: AmmoId[] = [];
     for (const def of Object.values(AMMO_DEFS)) {
-      if (def.weapon !== weapon) continue;
+      if (def.weapon !== base) continue;
       const inReserve = this.inventory.get(def.id as InventoryItemId) > 0;
-      const isLoaded = this.loadedAmmo[weapon] === def.id;
-      const isInMagazine = weapon === 'rifle' && this.magazine > 0 && isLoaded;
+      const isLoaded = this.loadedAmmo[base] === def.id;
+      const isInMagazine = base !== 'bow' && (base === 'revolver' ? this.revolverMagazine : this.magazine) > 0 && isLoaded;
       if (inReserve || isLoaded || isInMagazine) result.push(def.id);
     }
     return result;
   }
 
   private unloadCurrent(): void {
-    const weapon = this.current;
-    const id = this.loadedAmmo[weapon];
+    const base = this.base;
+    const id = this.loadedAmmo[base];
     if (!id) return;
 
-    if (weapon === 'bow') {
+    if (base === 'bow') {
       this.inventory.add(id, 1);
       this.loadedAmmo.bow = null;
+      return;
+    }
+
+    if (base === 'revolver') {
+      if (this.revolverMagazine > 0) this.inventory.add(id, this.revolverMagazine);
+      this.revolverMagazine = 0;
+      this.loadedAmmo.revolver = null;
       return;
     }
 

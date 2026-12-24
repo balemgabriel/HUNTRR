@@ -8,4 +8,4 @@ const engine = new Engine(container);
 engine.start();
 
 // Expose for quick debugging in devtools
-(window as unknown as { __huntrr: Engine }).__huntrr = engine;
+(window as unknown as { __westrrn: Engine }).__westrrn = engine;
